@@ -1,0 +1,275 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn, execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const repoRoot = path.resolve(__dirname, '..');
+
+const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pet-test-'));
+const serverPath = path.join(repoRoot, 'server', 'mcp-server.mjs');
+const hookExe = path.join(repoRoot, 'dist', 'bin', 'pet-hook.exe');
+const overlayExe = path.join(repoRoot, 'dist', 'bin', 'pet-overlay.exe');
+const spritesPath = path.join(repoRoot, 'shared', 'pet-sprites.json');
+
+function runHook(payloadObj) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(hookExe, [], {
+      env: { ...process.env, PLUGIN_DATA: tempDataDir },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => (out += d.toString()));
+    child.stderr.on('data', (d) => (err += d.toString()));
+    child.on('exit', (code) => {
+      resolve({ code, out: out.trim(), err });
+    });
+    child.on('error', reject);
+    child.stdin.end(JSON.stringify(payloadObj));
+  });
+}
+
+async function waitFor(fn, timeoutMs = 4000, stepMs = 80) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const res = await fn();
+    if (res) return res;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+let serverProc = null;
+let overlayProc = null;
+
+try {
+  // 1. Spawn MCP Server in --no-overlay mode first
+  serverProc = spawn(
+    'node',
+    [serverPath, `--data-dir=${tempDataDir}`, `--plugin-root=${repoRoot}`, '--no-overlay'],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+
+  let serverStderr = '';
+  serverProc.stderr.on('data', (d) => (serverStderr += d.toString()));
+
+  const pending = new Map();
+  let nextId = 1;
+  const rl = readline.createInterface({ input: serverProc.stdout });
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message));
+      else resolve(msg.result);
+    }
+  });
+
+  const rpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      serverProc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  // 2. MCP handshake & capabilities
+  const initRes = await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'verify', version: '1.0' } });
+  assert.ok(initRes.capabilities?.resources, 'Server must declare resources capability');
+  assert.ok(initRes.capabilities?.tools, 'Server must declare tools capability');
+  serverProc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+  // 3. tools/list verification
+  const toolsRes = await rpc('tools/list');
+  const toolNames = toolsRes.tools.map((t) => t.name);
+  for (const reqTool of ['pet_open_panel', 'pet_say', 'pet_react', 'pet_get_status', 'pet_app_action']) {
+    assert.ok(toolNames.includes(reqTool), `Missing tool: ${reqTool}`);
+  }
+  const openTool = toolsRes.tools.find((t) => t.name === 'pet_open_panel');
+  assert.equal(openTool._meta?.ui?.resourceUri, 'ui://antigravity-pet/panel.html');
+  assert.deepEqual(
+    openTool._meta?.['com.google.antigravity/ui']?.entrypoints?.map((e) => e.type),
+    ['aux_pane', 'global'],
+  );
+  const appTool = toolsRes.tools.find((t) => t.name === 'pet_app_action');
+  assert.deepEqual(appTool._meta?.ui?.visibility, ['app']);
+
+  // 4. resources/read verification
+  const resRead = await rpc('resources/read', { uri: 'ui://antigravity-pet/panel.html' });
+  const content = resRead.contents?.[0];
+  assert.equal(content?.mimeType, 'text/html;profile=mcp-app');
+  assert.ok(content?.text?.length > 1000 && Buffer.byteLength(content.text, 'utf8') < 10 * 1024 * 1024);
+  assert.ok(!content.text.includes('<script src='), 'HTML must be self-contained without external script src');
+
+  // 5. Tool calls & state persistence
+  const openRes = await rpc('tools/call', { name: 'pet_open_panel', arguments: {} });
+  assert.equal(openRes.structuredContent.character, 'astro');
+  assert.equal(openRes.structuredContent.renderStyle, 'smooth');
+  assert.equal(openRes.structuredContent.petScale, 1);
+  assert.equal(openRes.structuredContent.muted, true);
+
+  await rpc('tools/call', { name: 'pet_say', arguments: { text: 'Halo dunia test!', mood: 'happy' } });
+  const reactRes = await rpc('tools/call', { name: 'pet_react', arguments: { mood: 'celebrate' } });
+  assert.equal(reactRes.structuredContent.mood, 'celebrate');
+
+  await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'pet' } });
+  await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'snack' } });
+  const charRes = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_character', character: 'fox' } });
+  assert.equal(charRes.structuredContent.character, 'fox');
+  assert.equal(charRes.structuredContent.palette, 'autumn');
+  assert.equal(charRes.structuredContent.stats.pets, 1);
+  assert.equal(charRes.structuredContent.stats.snacks, 1);
+
+  const pixelRes = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_render_style', style: 'pixel' } });
+  assert.equal(pixelRes.structuredContent.renderStyle, 'pixel');
+  const smoothRes = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_render_style', style: 'smooth' } });
+  assert.equal(smoothRes.structuredContent.renderStyle, 'smooth');
+
+  const scaleLow = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_scale', scale: 0.1 } });
+  assert.equal(scaleLow.structuredContent.petScale, 0.5);
+  const scaleHigh = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_scale', scale: 5.0 } });
+  assert.equal(scaleHigh.structuredContent.petScale, 2.0);
+  const scaleCustom = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_scale', scale: 1.35 } });
+  assert.equal(scaleCustom.structuredContent.petScale, 1.35);
+
+  const offRes = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'save_offset', dx: -40, dy: -24 } });
+  assert.deepEqual(offRes.structuredContent.overlayOffset, { dx: -40, dy: -24 });
+  const resetOffRes = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'reset_offset' } });
+  assert.deepEqual(resetOffRes.structuredContent.overlayOffset, { dx: -18, dy: -12 });
+
+  const bridgeJson = await waitFor(() => {
+    const p = path.join(tempDataDir, 'bridge.json');
+    return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null;
+  });
+  assert.ok(bridgeJson.port > 0, 'bridge.json must record active port');
+
+  // 6. Test pet-hook.exe automatic Task Tracker & lifecycle events
+  const hkStart = await runHook({ hookEventName: 'SessionStart' });
+  assert.equal(hkStart.code, 0);
+  assert.equal(hkStart.out, '{}');
+
+  const hkPre = await runHook({
+    hookEventName: 'PreInvocation',
+    lastUserInput: 'Refactor auth middleware',
+  });
+  assert.equal(hkPre.code, 0);
+  assert.equal(hkPre.out, '{}');
+  const statePre = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`)).json();
+  assert.equal(statePre.taskTracker.active, true);
+  assert.equal(statePre.taskTracker.goal, 'Refactor auth middleware');
+  assert.ok(statePre.bubbleText.includes('Refactor auth middleware'));
+
+  const hkSteps = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: {
+      name: 'update_steps',
+      args: {
+        steps: [
+          { title: 'Inspect routes', status: 'done' },
+          { title: 'Edit auth middleware', status: 'in_progress' },
+          { title: 'Run unit tests', status: 'pending' },
+        ],
+      },
+    },
+  });
+  assert.equal(hkSteps.code, 0);
+  const stateSteps = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`)).json();
+  assert.equal(stateSteps.taskTracker.steps.length, 3);
+  assert.ok(stateSteps.bubbleText.includes('[1/3]') && stateSteps.bubbleText.includes('Edit auth middleware'));
+
+  const hkFocus = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: { name: 'update_focus', args: { focus: 'Memvalidasi token JWT' } },
+  });
+  assert.equal(hkFocus.code, 0);
+  const stateFocus = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`)).json();
+  assert.equal(stateFocus.taskTracker.currentFocus, 'Memvalidasi token JWT');
+
+  const hkCoding = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: { name: 'edit_file', args: { Path: 'C:\\repo\\src\\auth.ts' } },
+  });
+  assert.equal(hkCoding.code, 0);
+  assert.equal(hkCoding.out, '{}');
+  const stateCoding = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`)).json();
+  assert.equal(stateCoding.mood, 'coding');
+  assert.ok(stateCoding.bubbleText.includes('auth.ts'));
+
+  const hkCmd = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: { name: 'run_command', args: { toolSummary: 'Unit test execution', CommandLine: 'npm test' } },
+  });
+  assert.equal(hkCmd.code, 0);
+  assert.equal(hkCmd.out, '{}');
+
+  const hkErr = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: { name: 'run_command', args: { CommandLine: 'npm run lint' } },
+    error: 'exit status 1',
+  });
+  assert.equal(hkErr.code, 0);
+  assert.equal(hkErr.out, '{}');
+
+  const hkStop = await runHook({ hookEventName: 'Stop', terminationReason: 'NO_TOOL_CALL' });
+  assert.equal(hkStop.code, 0);
+  assert.equal(hkStop.out, '{}');
+
+  const stateAfterHooks = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`)).json();
+  assert.equal(stateAfterHooks.stats.sessions, 1);
+  assert.equal(stateAfterHooks.stats.edits, 1);
+  assert.equal(stateAfterHooks.stats.commands, 2);
+  assert.equal(stateAfterHooks.stats.turnsCompleted, 1);
+  assert.equal(stateAfterHooks.mood, 'celebrate');
+  assert.equal(stateAfterHooks.taskTracker.active, false);
+  assert.ok(stateAfterHooks.taskTracker.recentHistory.length >= 1);
+  assert.equal(stateAfterHooks.taskTracker.recentHistory[0].status, 'done');
+  assert.ok(stateAfterHooks.taskTracker.lastCompleted.includes('Refactor auth middleware'));
+
+  const statusTool = await rpc('tools/call', { name: 'pet_get_status', arguments: {} });
+  assert.ok(statusTool.content[0].text.includes('Style: smooth') && statusTool.content[0].text.includes('135%'));
+
+  // Verify pet-state.json persisted
+  await waitFor(() => fs.existsSync(path.join(tempDataDir, 'pet-state.json')));
+
+  // 7. Spawn real pet-overlay.exe and verify SSE connection, RAM footprint, and auto-exit
+  overlayProc = spawn(overlayExe, ['--port', String(bridgeJson.port), '--sprites', spritesPath], {
+    stdio: 'ignore',
+    windowsHide: false,
+  });
+
+  const healthConnected = await waitFor(async () => {
+    const h = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/health`)).json();
+    return h.overlayConnected ? h : null;
+  }, 5000);
+  assert.equal(healthConnected.overlayConnected, true);
+
+  // Measure pet-overlay.exe RAM usage
+  const memOut = execSync(
+    `powershell -NoProfile -Command "(Get-Process -Id ${overlayProc.pid}).WorkingSet64"`,
+    { encoding: 'utf8' },
+  ).trim();
+  const workingSetMB = Number(memOut) / (1024 * 1024);
+  console.log(`pet-overlay.exe WorkingSet RAM: ${workingSetMB.toFixed(2)} MB`);
+  assert.ok(workingSetMB > 0 && workingSetMB < 28, `Unexpected overlay RAM usage: ${workingSetMB.toFixed(2)} MB`);
+
+  // Close MCP server stdin -> must send shutdown SSE and cause overlay to exit cleanly
+  const overlayExited = new Promise((resolve) => overlayProc.once('exit', (code) => resolve(code)));
+  serverProc.stdin.end();
+  const ovCode = await Promise.race([
+    overlayExited,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('Overlay did not exit after server shutdown')), 5000)),
+  ]);
+  console.log(`pet-overlay.exe exited cleanly with code ${ovCode}`);
+  assert.equal(serverStderr.trim(), '', `Unexpected server stderr: ${serverStderr}`);
+
+  console.log('ALL END-TO-END VERIFICATIONS PASSED!');
+} finally {
+  try { overlayProc?.kill(); } catch {}
+  try { serverProc?.kill(); } catch {}
+  fs.rmSync(tempDataDir, { recursive: true, force: true });
+}

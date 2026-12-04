@@ -1,0 +1,13 @@
+{
+  "name": "antigravity-pet",
+  "displayName": "Antigravity Pet",
+  "version": "1.0.0",
+  "description": "Lightweight Windows coding companion for Antigravity Desktop with Smooth Vector Chibi & 8-bit pixel-art modes, resizable window-docked Win32 overlay, and automatic 0-token task tracking.",
+  "logo": "assets/logo.svg",
+  "author": "Hanan",
+  "suggestedPrompts": [
+    "Open the Antigravity Pet panel",
+    "Check my pet status and current level",
+    "Make my pet celebrate completing this task"
+  ]
+}
