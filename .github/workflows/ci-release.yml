@@ -32,6 +32,12 @@ jobs:
           update: false
           install: mingw-w64-ucrt-x86_64-gcc
 
+      - name: Add MSYS2 UCRT64 bin to PATH
+        shell: powershell
+        run: |
+          $ucrtBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "ucrt64\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $ucrtBin
+
       - name: Install build devDependencies
         run: npm ci
 
