@@ -25,6 +25,7 @@ jobs:
           cache: 'npm'
 
       - name: Setup MSYS2 UCRT64 toolchain
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -37,7 +38,7 @@ jobs:
       - name: Build UI bundle and native Win32 binaries
         shell: powershell
         env:
-          CXX: C:\msys64\ucrt64\bin\g++.exe
+          CXX: ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin\g++.exe
         run: |
           npm.cmd run build:ui
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -46,7 +47,10 @@ jobs:
       - name: Audit binary DLL dependencies
         shell: powershell
         run: |
-          $objdump = "C:\msys64\ucrt64\bin\objdump.exe"
+          $objdump = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "ucrt64\bin\objdump.exe"
+          if (-not (Test-Path $objdump)) {
+            $objdump = (Get-Command objdump -ErrorAction Stop | Select-Object -ExpandProperty Source -First 1)
+          }
           foreach ($bin in @("dist\bin\pet-hook.exe", "dist\bin\pet-overlay.exe")) {
             $dlls = & $objdump -p $bin | Select-String "DLL Name:"
             Write-Host "=== $bin ==="
