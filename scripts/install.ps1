@@ -1,5 +1,5 @@
 param(
-    [string]$Repo = "YOUR_GITHUB_USERNAME/antigravity-pet",
+    [string]$Repo = "HanzelBro/antigravity-pet",
     [string]$Version = "latest",
     [switch]$FromSource,
     [switch]$FromRelease

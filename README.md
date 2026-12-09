@@ -41,18 +41,18 @@ A lightweight, window-docked coding companion plugin for **Antigravity Desktop**
 Open PowerShell and run:
 
 ```powershell
-irm https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/antigravity-pet/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/HanzelBro/antigravity-pet/main/scripts/install.ps1 | iex
 ```
 
 Or specify the repository explicitly:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/antigravity-pet/main/scripts/install.ps1))) -Repo "YOUR_GITHUB_USERNAME/antigravity-pet"
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/HanzelBro/antigravity-pet/main/scripts/install.ps1))) -Repo "HanzelBro/antigravity-pet"
 ```
 
 #### Option 2 — Manual ZIP Install
 
-1. Download `antigravity-pet-windows-x64.zip` from [GitHub Releases](https://github.com/YOUR_GITHUB_USERNAME/antigravity-pet/releases/latest).
+1. Download `antigravity-pet-windows-x64.zip` from [GitHub Releases](https://github.com/HanzelBro/antigravity-pet/releases/latest).
 2. Extract its contents directly into:
    ```text
    %USERPROFILE%\.gemini\config\plugins\antigravity-pet
@@ -63,7 +63,7 @@ Or specify the repository explicitly:
 #### Option 3 — Build & Deploy from Source
 
 ```powershell
-git clone https://github.com/YOUR_GITHUB_USERNAME/antigravity-pet.git
+git clone https://github.com/HanzelBro/antigravity-pet.git
 cd antigravity-pet
 npm install
 npm run deploy
@@ -135,12 +135,12 @@ Pushing a version tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`) automat
 Buka PowerShell lalu jalankan:
 
 ```powershell
-irm https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/antigravity-pet/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/HanzelBro/antigravity-pet/main/scripts/install.ps1 | iex
 ```
 
 #### Opsi 2 — Instalasi Manual dari File ZIP Release
 
-1. Unduh `antigravity-pet-windows-x64.zip` dari halaman [GitHub Releases](https://github.com/YOUR_GITHUB_USERNAME/antigravity-pet/releases/latest).
+1. Unduh `antigravity-pet-windows-x64.zip` dari halaman [GitHub Releases](https://github.com/HanzelBro/antigravity-pet/releases/latest).
 2. Ekstrak seluruh isinya langsung ke folder:
    ```text
    %USERPROFILE%\.gemini\config\plugins\antigravity-pet
@@ -151,7 +151,7 @@ irm https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/antigravity-pet/main/
 #### Opsi 3 — Build & Deploy dari Source
 
 ```powershell
-git clone https://github.com/YOUR_GITHUB_USERNAME/antigravity-pet.git
+git clone https://github.com/HanzelBro/antigravity-pet.git
 cd antigravity-pet
 npm install
 npm run deploy
