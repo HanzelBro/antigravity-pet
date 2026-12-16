@@ -79,6 +79,24 @@ if ($UseLocalSource) {
         Write-Host "Downloading $($Asset.name) ($($Release.tag_name))..."
         Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $ZipFile -Headers $Headers -UseBasicParsing
 
+        $ShaAsset = $Release.assets | Where-Object { $_.name -eq "$($Asset.name).sha256" } | Select-Object -First 1
+        if (-not $ShaAsset) {
+            $ShaAsset = $Release.assets | Where-Object { $_.name -like "*.sha256" } | Select-Object -First 1
+        }
+        if ($ShaAsset) {
+            $ShaPath = Join-Path $TempRoot $ShaAsset.name
+            Invoke-WebRequest -Uri $ShaAsset.browser_download_url -OutFile $ShaPath -Headers $Headers -UseBasicParsing
+            $RawSha = (Get-Content -Path $ShaPath -Raw).Trim()
+            if ($RawSha -match "^([0-9a-fA-F]{64})\b") {
+                $ExpectedHash = $Matches[1].ToLowerInvariant()
+                $ActualHash = (Get-FileHash -Path $ZipFile -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($ActualHash -ne $ExpectedHash) {
+                    throw "SHA-256 checksum mismatch for $($Asset.name)! Expected $ExpectedHash, got $ActualHash."
+                }
+                Write-Host "Verified SHA-256 checksum: $ActualHash"
+            }
+        }
+
         Write-Host "Extracting plugin bundle..."
         Expand-Archive -Path $ZipFile -DestinationPath $ExtractDir -Force
 

@@ -81,7 +81,11 @@ try {
 
     Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $OutZip -Force
     $ZipKB = [math]::Round((Get-Item $OutZip).Length / 1KB, 1)
-    Write-Host "Created release archive: $OutZip ($ZipKB KB)"
+    $HashHex = (Get-FileHash -Path $OutZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    $ZipName = Split-Path -Leaf $OutZip
+    $ShaFile = "$OutZip.sha256"
+    Set-Content -Path $ShaFile -Value "$HashHex  $ZipName" -Encoding ASCII
+    Write-Host "Created release archive: $OutZip ($ZipKB KB, SHA-256: $HashHex)"
 } finally {
     if (Test-Path $StageDir) {
         Remove-Item $StageDir -Recurse -Force -ErrorAction SilentlyContinue

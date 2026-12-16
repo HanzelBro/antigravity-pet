@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -38,6 +39,7 @@ const bridgeFilePath = path.join(opts.dataDir, 'bridge.json');
 
 const sseClients = new Set();
 let bridgePort = 48765;
+const bridgeToken = crypto.randomBytes(32).toString('hex');
 let overlayChild = null;
 let shuttingDown = false;
 
@@ -76,6 +78,11 @@ function spawnOverlayIfNeeded() {
         detached: true,
         windowsHide: true,
         stdio: 'ignore',
+        env: {
+          ...process.env,
+          PLUGIN_DATA: opts.dataDir,
+          ANTIGRAVITY_PET_TOKEN: bridgeToken,
+        },
       },
     );
     overlayChild = child;
@@ -154,7 +161,23 @@ function writeJsonResponse(res, status, data) {
   res.end(body);
 }
 
+function isAuthorizedRequest(req) {
+  const auth = req.headers.authorization;
+  if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) return false;
+  const provided = Buffer.from(auth.slice('Bearer '.length).trim(), 'utf8');
+  const expected = Buffer.from(bridgeToken, 'utf8');
+  if (provided.length !== expected.length) return false;
+  return crypto.timingSafeEqual(provided, expected);
+}
+
 const httpServer = http.createServer(async (req, res) => {
+  if (req.headers.origin !== undefined) {
+    return writeJsonResponse(res, 403, { ok: false, error: 'forbidden_origin' });
+  }
+  if (!isAuthorizedRequest(req)) {
+    return writeJsonResponse(res, 401, { ok: false, error: 'unauthorized' });
+  }
+
   const urlPath = (req.url || '/').split('?')[0];
 
   if (req.method === 'GET' && urlPath === '/health') {
@@ -223,7 +246,7 @@ function writeBridgeFile(port) {
   const tmp = `${bridgeFilePath}.tmp`;
   fs.writeFileSync(
     tmp,
-    JSON.stringify({ port, pid: process.pid, startedAt: Date.now() }, null, 2),
+    JSON.stringify({ port, pid: process.pid, startedAt: Date.now(), token: bridgeToken }, null, 2),
     'utf8',
   );
   fs.renameSync(tmp, bridgeFilePath);
