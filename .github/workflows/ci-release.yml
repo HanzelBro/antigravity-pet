@@ -75,7 +75,7 @@ jobs:
         run: powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1 -SkipBuild
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: antigravity-pet-windows-x64
           path: |
