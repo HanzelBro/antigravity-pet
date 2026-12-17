@@ -147,6 +147,16 @@ try {
     return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null;
   });
   assert.ok(bridgeJson.port > 0, 'bridge.json must record active port');
+  assert.ok(typeof bridgeJson.token === 'string' && bridgeJson.token.length >= 32, 'bridge.json must record auth token');
+  const authHeaders = { Authorization: `Bearer ${bridgeJson.token}` };
+
+  // Verify unauthorized and cross-origin requests are rejected
+  const unauthRes = await fetch(`http://127.0.0.1:${bridgeJson.port}/state`);
+  assert.equal(unauthRes.status, 401, 'Unauthenticated request must return 401');
+  const crossOriginRes = await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, {
+    headers: { ...authHeaders, Origin: 'https://evil.example' },
+  });
+  assert.equal(crossOriginRes.status, 403, 'Cross-origin request must return 403');
 
   // 6. Test pet-hook.exe automatic Task Tracker & lifecycle events
   const hkStart = await runHook({ hookEventName: 'SessionStart' });
@@ -159,7 +169,7 @@ try {
   });
   assert.equal(hkPre.code, 0);
   assert.equal(hkPre.out, '{}');
-  const statePre = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`)).json();
+  const statePre = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
   assert.equal(statePre.taskTracker.active, true);
   assert.equal(statePre.taskTracker.goal, 'Refactor auth middleware');
   assert.ok(statePre.bubbleText.includes('Refactor auth middleware'));
@@ -178,7 +188,7 @@ try {
     },
   });
   assert.equal(hkSteps.code, 0);
-  const stateSteps = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`)).json();
+  const stateSteps = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
   assert.equal(stateSteps.taskTracker.steps.length, 3);
   assert.ok(stateSteps.bubbleText.includes('[1/3]') && stateSteps.bubbleText.includes('Edit auth middleware'));
 
@@ -187,7 +197,7 @@ try {
     toolCall: { name: 'update_focus', args: { focus: 'Memvalidasi token JWT' } },
   });
   assert.equal(hkFocus.code, 0);
-  const stateFocus = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`)).json();
+  const stateFocus = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
   assert.equal(stateFocus.taskTracker.currentFocus, 'Memvalidasi token JWT');
 
   const hkCoding = await runHook({
@@ -196,7 +206,7 @@ try {
   });
   assert.equal(hkCoding.code, 0);
   assert.equal(hkCoding.out, '{}');
-  const stateCoding = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`)).json();
+  const stateCoding = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
   assert.equal(stateCoding.mood, 'coding');
   assert.ok(stateCoding.bubbleText.includes('auth.ts'));
 
@@ -219,7 +229,7 @@ try {
   assert.equal(hkStop.code, 0);
   assert.equal(hkStop.out, '{}');
 
-  const stateAfterHooks = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`)).json();
+  const stateAfterHooks = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
   assert.equal(stateAfterHooks.stats.sessions, 1);
   assert.equal(stateAfterHooks.stats.edits, 1);
   assert.equal(stateAfterHooks.stats.commands, 2);
@@ -238,12 +248,13 @@ try {
 
   // 7. Spawn real pet-overlay.exe and verify SSE connection, RAM footprint, and auto-exit
   overlayProc = spawn(overlayExe, ['--port', String(bridgeJson.port), '--sprites', spritesPath], {
+    env: { ...process.env, PLUGIN_DATA: tempDataDir },
     stdio: 'ignore',
     windowsHide: false,
   });
 
   const healthConnected = await waitFor(async () => {
-    const h = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/health`)).json();
+    const h = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/health`, { headers: authHeaders })).json();
     return h.overlayConnected ? h : null;
   }, 5000);
   assert.equal(healthConnected.overlayConnected, true);

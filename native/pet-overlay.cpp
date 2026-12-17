@@ -308,6 +308,7 @@ static HANDLE g_stopEvent = nullptr;
 static HANDLE g_sseThread = nullptr;
 
 static int g_port = 48765;
+static std::string g_token;
 static bool g_standalone = false;
 static std::string g_spritesPath;
 
@@ -460,7 +461,9 @@ static std::string readFileUtf8(const std::string& path) {
     return out;
 }
 
-static int readBridgePortFromDisk() {
+static void readBridgeConfigFromDisk(int& outPort, std::string& outToken) {
+    outPort = 48765;
+    outToken.clear();
     wchar_t buf[MAX_PATH];
     std::wstring path;
     DWORD len = GetEnvironmentVariableW(L"PLUGIN_DATA", buf, MAX_PATH);
@@ -472,16 +475,18 @@ static int readBridgePortFromDisk() {
             path = std::wstring(buf) + L"\\.gemini\\antigravity\\plugin-data\\antigravity-pet\\bridge.json";
         }
     }
-    if (path.empty()) return 48765;
+    if (path.empty()) return;
     std::string content = readFileUtf8(wideToUtf8(path));
     JsonVal root;
     if (parseJson(content, root)) {
         if (const JsonVal* p = root.get("port")) {
             int port = static_cast<int>(p->num(48765));
-            if (port > 0 && port <= 65535) return port;
+            if (port > 0 && port <= 65535) outPort = port;
+        }
+        if (const JsonVal* t = root.get("token")) {
+            outToken = t->str("");
         }
     }
-    return 48765;
 }
 
 static bool loadSpritesFile(const std::string& path) {
@@ -823,8 +828,11 @@ static DWORD WINAPI postInteractProc(LPVOID param) {
         if (hConn) {
             HINTERNET hReq = WinHttpOpenRequest(hConn, L"POST", L"/interact", nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
             if (hReq) {
-                const wchar_t* hdrs = L"Content-Type: application/json; charset=utf-8\r\n";
-                if (WinHttpSendRequest(hReq, hdrs, static_cast<DWORD>(-1L), const_cast<char*>(p->jsonBody.data()), static_cast<DWORD>(p->jsonBody.size()), static_cast<DWORD>(p->jsonBody.size()), 0)) {
+                std::wstring hdrs = L"Content-Type: application/json; charset=utf-8\r\n";
+                if (!g_token.empty()) {
+                    hdrs += L"Authorization: Bearer " + utf8ToWide(g_token) + L"\r\n";
+                }
+                if (WinHttpSendRequest(hReq, hdrs.c_str(), static_cast<DWORD>(-1L), const_cast<char*>(p->jsonBody.data()), static_cast<DWORD>(p->jsonBody.size()), static_cast<DWORD>(p->jsonBody.size()), 0)) {
                     WinHttpReceiveResponse(hReq, nullptr);
                 }
                 WinHttpCloseHandle(hReq);
@@ -894,7 +902,12 @@ static DWORD WINAPI sseThreadProc(LPVOID) {
         HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET", L"/events", nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0) : nullptr;
 
         bool ok = false;
-        if (hReq && WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse(hReq, nullptr)) {
+        std::wstring sseHdrs;
+        if (!g_token.empty()) {
+            sseHdrs = L"Authorization: Bearer " + utf8ToWide(g_token) + L"\r\n";
+        }
+        LPCWSTR hdrPtr = sseHdrs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : sseHdrs.c_str();
+        if (hReq && WinHttpSendRequest(hReq, hdrPtr, static_cast<DWORD>(sseHdrs.size()), nullptr, 0, 0, 0) && WinHttpReceiveResponse(hReq, nullptr)) {
             DWORD statusCode = 0;
             DWORD statusSize = sizeof(statusCode);
             WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
@@ -1999,7 +2012,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
     if (argv) LocalFree(argv);
 
-    if (!portSet) g_port = readBridgePortFromDisk();
+    int diskPort = 48765;
+    std::string diskToken;
+    readBridgeConfigFromDisk(diskPort, diskToken);
+    if (!portSet) g_port = diskPort;
+
+    wchar_t tokBuf[512]{};
+    DWORD tokLen = GetEnvironmentVariableW(L"ANTIGRAVITY_PET_TOKEN", tokBuf, 512);
+    if (tokLen > 0 && tokLen < 512) {
+        g_token = wideToUtf8(std::wstring(tokBuf, tokLen));
+    } else {
+        g_token = diskToken;
+    }
 
     if (g_spritesPath.empty()) {
         wchar_t exePath[MAX_PATH]{};

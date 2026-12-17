@@ -30,7 +30,13 @@ static std::string getEnvStr(const char* name) {
     return {};
 }
 
-static int readBridgePort() {
+struct BridgeConfig {
+    int port = 48765;
+    std::string token;
+};
+
+static BridgeConfig readBridgeConfig() {
+    BridgeConfig cfg;
     std::string path;
     std::string pluginData = getEnvStr("PLUGIN_DATA");
     if (!pluginData.empty()) {
@@ -41,24 +47,45 @@ static int readBridgePort() {
             path = profile + "\\.gemini\\antigravity\\plugin-data\\antigravity-pet\\bridge.json";
         }
     }
-    if (path.empty()) return 48765;
+    if (path.empty()) return cfg;
 
     FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return 48765;
-    char buf[1024];
+    if (!fp) return cfg;
+    char buf[2048];
     size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
     std::fclose(fp);
     buf[n] = '\0';
 
-    const char* p = std::strstr(buf, "\"port\"");
-    if (!p) return 48765;
-    p += 6;
-    while (*p && (*p == ' ' || *p == '\t' || *p == ':')) ++p;
-    int port = std::atoi(p);
-    return (port > 0 && port <= 65535) ? port : 48765;
+    if (const char* p = std::strstr(buf, "\"port\"")) {
+        p += 6;
+        while (*p && (*p == ' ' || *p == '\t' || *p == ':')) ++p;
+        int port = std::atoi(p);
+        if (port > 0 && port <= 65535) cfg.port = port;
+    }
+    if (const char* t = std::strstr(buf, "\"token\"")) {
+        t += 7;
+        while (*t && (*t == ' ' || *t == '\t' || *t == ':')) ++t;
+        if (*t == '"') {
+            ++t;
+            const char* end = std::strchr(t, '"');
+            if (end && end > t && (end - t) <= 256) {
+                cfg.token.assign(t, static_cast<size_t>(end - t));
+            }
+        }
+    }
+    return cfg;
 }
 
-static void postHookPayload(int port, const std::string& jsonBody) {
+static std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring w(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], len);
+    return w;
+}
+
+static void postHookPayload(const BridgeConfig& cfg, const std::string& jsonBody) {
     if (jsonBody.empty()) return;
 
     HINTERNET hSession = WinHttpOpen(
@@ -75,7 +102,7 @@ static void postHookPayload(int port, const std::string& jsonBody) {
     HINTERNET hConnect = WinHttpConnect(
         hSession,
         L"127.0.0.1",
-        static_cast<INTERNET_PORT>(port),
+        static_cast<INTERNET_PORT>(cfg.port),
         0
     );
     if (hConnect) {
@@ -89,10 +116,13 @@ static void postHookPayload(int port, const std::string& jsonBody) {
             0
         );
         if (hRequest) {
-            const wchar_t* headers = L"Content-Type: application/json; charset=utf-8\r\n";
+            std::wstring headers = L"Content-Type: application/json; charset=utf-8\r\n";
+            if (!cfg.token.empty()) {
+                headers += L"Authorization: Bearer " + utf8ToWide(cfg.token) + L"\r\n";
+            }
             if (WinHttpSendRequest(
                     hRequest,
-                    headers,
+                    headers.c_str(),
                     static_cast<DWORD>(-1L),
                     const_cast<char*>(jsonBody.data()),
                     static_cast<DWORD>(jsonBody.size()),
@@ -109,8 +139,8 @@ static void postHookPayload(int port, const std::string& jsonBody) {
 
 int main() {
     std::string payload = readStdinBounded(262144);
-    int port = readBridgePort();
-    postHookPayload(port, payload);
+    BridgeConfig cfg = readBridgeConfig();
+    postHookPayload(cfg, payload);
     std::fwrite("{}\n", 1, 3, stdout);
     std::fflush(stdout);
     return 0;
