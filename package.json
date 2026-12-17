@@ -22,7 +22,7 @@
     "test": "node tests/verify.mjs"
   },
   "devDependencies": {
-    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/ext-apps": "^2.1.0",
     "esbuild": "^0.25.0"
   }
 }
