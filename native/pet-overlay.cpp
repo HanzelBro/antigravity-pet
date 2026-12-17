@@ -280,6 +280,7 @@ struct PetVisualState {
 
 static constexpr int BUBBLE_ZONE_H = 100;
 static constexpr UINT WM_STATE_UPDATE = WM_APP + 1;
+static constexpr UINT WM_DPICHANGED_MSG = 0x02E0;
 static constexpr UINT TIMER_ANIM = 1;
 static constexpr UINT TIMER_DOCK = 2;
 
@@ -320,6 +321,7 @@ static bool g_offsetLoaded = false;
 
 static int g_winW = 264;
 static int g_winH = 220;
+static float g_dpiScale = 1.0f;
 static HBITMAP g_dibBmp = nullptr;
 static void* g_dibBits = nullptr;
 static int g_dibW = 0;
@@ -334,6 +336,12 @@ static bool g_menuOpen = false;
 static bool g_hovering = false;
 static bool g_trackingMouse = false;
 
+static HWND g_cachedFgHwnd = nullptr;
+static DWORD g_cachedFgPid = 0;
+static bool g_cachedFgIsAgy = false;
+static UINT g_animIntervalMs = 0;
+static ULONGLONG g_lastAnimTick = 0;
+
 static bool g_dragging = false;
 static bool g_dragMoved = false;
 static POINT g_dragStartScreen{};
@@ -346,11 +354,59 @@ static float clampScale(float s) {
     return s;
 }
 
-static void computeWindowDims(float scale, int& outW, int& outH) {
+static float clampDpiScale(float s) {
+    if (s < 0.75f) return 0.75f;
+    if (s > 4.0f) return 4.0f;
+    return s;
+}
+
+static void enableDpiAwareness() {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (!hUser32) return;
+    using SetDpiCtxFn = BOOL(WINAPI*)(HANDLE);
+    auto pSetCtx = reinterpret_cast<SetDpiCtxFn>(
+        reinterpret_cast<void*>(GetProcAddress(hUser32, "SetProcessDpiAwarenessContext")));
+    if (pSetCtx && pSetCtx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) {
+        return;
+    }
+    using SetDpiAwareFn = BOOL(WINAPI*)();
+    auto pSetAware = reinterpret_cast<SetDpiAwareFn>(
+        reinterpret_cast<void*>(GetProcAddress(hUser32, "SetProcessDPIAware")));
+    if (pSetAware) pSetAware();
+}
+
+static float queryWindowDpiScale(HWND hwnd) {
+    UINT dpi = 0;
+    HWND target = (hwnd && IsWindow(hwnd)) ? hwnd : nullptr;
+    if (target) {
+        static HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+        static auto pGetDpi = hUser32
+            ? reinterpret_cast<GetDpiForWindowFn>(reinterpret_cast<void*>(GetProcAddress(hUser32, "GetDpiForWindow")))
+            : nullptr;
+        if (pGetDpi) {
+            dpi = pGetDpi(target);
+        }
+    }
+    if (dpi == 0) {
+        HDC dc = GetDC(target);
+        if (dc) {
+            int px = GetDeviceCaps(dc, LOGPIXELSX);
+            if (px > 0) dpi = static_cast<UINT>(px);
+            ReleaseDC(target, dc);
+        }
+    }
+    if (dpi == 0) dpi = 96;
+    return clampDpiScale(static_cast<float>(dpi) / 96.0f);
+}
+
+static void computeWindowDims(float scale, float dpiScale, int& outW, int& outH) {
     float sc = clampScale(scale);
-    int petBox = static_cast<int>(std::round(96.0f * sc));
-    outW = std::max(264, petBox + 60);
-    outH = BUBBLE_ZONE_H + petBox + 22;
+    float d = clampDpiScale(dpiScale);
+    int bubbleZoneH = static_cast<int>(std::round(BUBBLE_ZONE_H * d));
+    int petBox = static_cast<int>(std::round(96.0f * sc * d));
+    outW = std::max(static_cast<int>(std::round(264.0f * d)), petBox + static_cast<int>(std::round(60.0f * d)));
+    outH = bubbleZoneH + petBox + static_cast<int>(std::round(22.0f * d));
 }
 
 // ---------------- Helpers ----------------
@@ -511,6 +567,12 @@ static bool isAntigravityWindow(HWND hwnd) {
 
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
+    if (hwnd == g_cachedFgHwnd && pid == g_cachedFgPid && pid != 0) {
+        return g_cachedFgIsAgy;
+    }
+
+    bool matched = false;
+    bool checkedProc = false;
     if (pid != 0) {
         HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (hProc) {
@@ -519,36 +581,84 @@ static bool isAntigravityWindow(HWND hwnd) {
             bool ok = QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz) != 0;
             CloseHandle(hProc);
             if (ok && sz > 0) {
+                checkedProc = true;
                 std::wstring full = toLowerWide(std::wstring(pathBuf, sz));
                 size_t slash = full.find_last_of(L"\\/");
                 std::wstring base = (slash == std::wstring::npos) ? full : full.substr(slash + 1);
                 if (base == L"antigravity.exe" || base.find(L"antigravity") != std::wstring::npos) {
-                    return true;
+                    matched = true;
                 }
-                return false;
             }
         }
     }
 
-    wchar_t titleBuf[256]{};
-    int tlen = GetWindowTextW(hwnd, titleBuf, 256);
-    if (tlen > 0) {
-        std::wstring title = toLowerWide(std::wstring(titleBuf, tlen));
-        if (title.find(L"antigravity") != std::wstring::npos) {
-            return true;
+    if (!checkedProc) {
+        wchar_t titleBuf[256]{};
+        int tlen = GetWindowTextW(hwnd, titleBuf, 256);
+        if (tlen > 0) {
+            std::wstring title = toLowerWide(std::wstring(titleBuf, tlen));
+            if (title.find(L"antigravity") != std::wstring::npos) {
+                matched = true;
+            }
         }
     }
-    return false;
+
+    g_cachedFgHwnd = hwnd;
+    g_cachedFgPid = pid;
+    g_cachedFgIsAgy = matched;
+    return matched;
 }
 
 static void renderOverlayFrame();
 
+static UINT desiredAnimIntervalMs(const PetVisualState& st, bool visible) {
+    if (!visible) return 0;
+    if (st.renderStyle == "pixel") return 420;
+    if (st.mood == "sleep") return 120;
+    if (st.mood == "idle") return 66;
+    return 40;
+}
+
+static void updateAnimTimer(HWND hwnd) {
+    if (!hwnd) return;
+    PetVisualState st;
+    EnterCriticalSection(&g_cs);
+    st = g_state;
+    LeaveCriticalSection(&g_cs);
+
+    bool visible = IsWindowVisible(hwnd) != FALSE;
+    UINT nextMs = desiredAnimIntervalMs(st, visible);
+    if (nextMs == g_animIntervalMs) return;
+
+    if (g_animIntervalMs != 0) {
+        KillTimer(hwnd, TIMER_ANIM);
+    }
+    g_animIntervalMs = nextMs;
+    if (nextMs != 0) {
+        g_lastAnimTick = GetTickCount64();
+        SetTimer(hwnd, TIMER_ANIM, nextMs, nullptr);
+    }
+}
+
 static void syncWithAntigravityWindow(HWND hwnd) {
     if (g_standalone) {
+        float nextDpi = queryWindowDpiScale(hwnd);
+        bool dpiChanged = std::abs(nextDpi - g_dpiScale) > 0.01f;
+        if (dpiChanged) {
+            g_dpiScale = nextDpi;
+            float curScale = 1.0f;
+            EnterCriticalSection(&g_cs);
+            curScale = g_state.petScale;
+            LeaveCriticalSection(&g_cs);
+            computeWindowDims(curScale, g_dpiScale, g_winW, g_winH);
+            g_lastPlacedX = INT_MIN;
+        }
         RECT wa{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-        int x = wa.right - g_winW + g_offsetX;
-        int y = wa.bottom - g_winH + g_offsetY;
+        int physOffX = static_cast<int>(std::round(g_offsetX * g_dpiScale));
+        int physOffY = static_cast<int>(std::round(g_offsetY * g_dpiScale));
+        int x = wa.right - g_winW + physOffX;
+        int y = wa.bottom - g_winH + physOffY;
         if (!g_dragging && (x != g_lastPlacedX || y != g_lastPlacedY)) {
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, g_winW, g_winH, SWP_NOACTIVATE);
             g_lastPlacedX = x;
@@ -557,7 +667,10 @@ static void syncWithAntigravityWindow(HWND hwnd) {
         if (!IsWindowVisible(hwnd)) {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             renderOverlayFrame();
+        } else if (dpiChanged) {
+            renderOverlayFrame();
         }
+        updateAnimTimer(hwnd);
         return;
     }
 
@@ -571,10 +684,23 @@ static void syncWithAntigravityWindow(HWND hwnd) {
 
     if (targetAgy) {
         g_lastAgyHwnd = targetAgy;
+        float nextDpi = queryWindowDpiScale(targetAgy);
+        bool dpiChanged = std::abs(nextDpi - g_dpiScale) > 0.01f;
+        if (dpiChanged) {
+            g_dpiScale = nextDpi;
+            float curScale = 1.0f;
+            EnterCriticalSection(&g_cs);
+            curScale = g_state.petScale;
+            LeaveCriticalSection(&g_cs);
+            computeWindowDims(curScale, g_dpiScale, g_winW, g_winH);
+            g_lastPlacedX = INT_MIN;
+        }
         RECT agyRect{};
         if (GetWindowRect(targetAgy, &agyRect)) {
-            int x = agyRect.right - g_winW + g_offsetX;
-            int y = agyRect.bottom - g_winH + g_offsetY;
+            int physOffX = static_cast<int>(std::round(g_offsetX * g_dpiScale));
+            int physOffY = static_cast<int>(std::round(g_offsetY * g_dpiScale));
+            int x = agyRect.right - g_winW + physOffX;
+            int y = agyRect.bottom - g_winH + physOffY;
 
             if (agyRect.right - agyRect.left >= g_winW) {
                 x = std::max(static_cast<int>(agyRect.left), std::min(x, static_cast<int>(agyRect.right) - g_winW));
@@ -591,12 +717,16 @@ static void syncWithAntigravityWindow(HWND hwnd) {
             if (!IsWindowVisible(hwnd)) {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 renderOverlayFrame();
+            } else if (dpiChanged) {
+                renderOverlayFrame();
             }
+            updateAnimTimer(hwnd);
         }
     } else {
         if (IsWindowVisible(hwnd)) {
             ShowWindow(hwnd, SW_HIDE);
         }
+        updateAnimTimer(hwnd);
     }
 }
 
@@ -915,28 +1045,29 @@ static void drawEllipseCenter(Gdiplus::Graphics& g, const Gdiplus::Pen& p, float
 }
 
 static void drawSmartBubble(Gdiplus::Graphics& g, const std::wstring& text, const std::string& mood,
-                            bool isPeek, bool taskActive, int winW, float bubbleBottomY) {
+                            bool isPeek, bool taskActive, int winW, float bubbleBottomY, float dpiScale) {
     if (text.empty()) return;
+    float d = clampDpiScale(dpiScale);
 
     Gdiplus::FontFamily ff(L"Segoe UI");
-    Gdiplus::Font font(&ff, 11.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font font(&ff, 11.5f * d, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::StringFormat fmt;
     fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
     fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisWord);
 
-    float maxTextW = static_cast<float>(winW - 32);
-    Gdiplus::RectF layoutRect(0.0f, 0.0f, maxTextW, 68.0f);
+    float maxTextW = static_cast<float>(winW) - 32.0f * d;
+    Gdiplus::RectF layoutRect(0.0f, 0.0f, maxTextW, 68.0f * d);
     Gdiplus::RectF bound;
     g.MeasureString(text.c_str(), -1, &font, layoutRect, &fmt, &bound);
 
-    float textW = std::max(54.0f, std::min(maxTextW, bound.Width + 6.0f));
-    float textH = std::max(18.0f, std::min(68.0f, bound.Height + 2.0f));
+    float textW = std::max(54.0f * d, std::min(maxTextW, bound.Width + 6.0f * d));
+    float textH = std::max(18.0f * d, std::min(68.0f * d, bound.Height + 2.0f * d));
 
-    float boxW = textW + 20.0f;
-    float boxH = textH + 14.0f;
+    float boxW = textW + 20.0f * d;
+    float boxH = textH + 14.0f * d;
     float boxX = (static_cast<float>(winW) - boxW) * 0.5f;
-    float boxY = std::max(4.0f, bubbleBottomY - boxH - 6.0f);
+    float boxY = std::max(4.0f * d, bubbleBottomY - boxH - 6.0f * d);
 
     Gdiplus::Color accent(255, 56, 189, 248);
     if (mood == "error") accent = Gdiplus::Color(255, 244, 63, 94);
@@ -945,17 +1076,19 @@ static void drawSmartBubble(Gdiplus::Graphics& g, const std::wstring& text, cons
     else if (taskActive) accent = Gdiplus::Color(255, 56, 189, 248);
     else if (isPeek) accent = Gdiplus::Color(220, 148, 163, 184);
 
+    float rad = 10.0f * d;
+
     // Drop shadow
     {
         Gdiplus::GraphicsPath shadowPath;
-        addRoundedRectPath(shadowPath, boxX + 1.5f, boxY + 2.5f, boxW, boxH, 10.0f);
+        addRoundedRectPath(shadowPath, boxX + 1.5f * d, boxY + 2.5f * d, boxW, boxH, rad);
         Gdiplus::SolidBrush shBrush(Gdiplus::Color(90, 0, 0, 0));
         g.FillPath(&shBrush, &shadowPath);
     }
 
     // Main bubble body
     Gdiplus::GraphicsPath boxPath;
-    addRoundedRectPath(boxPath, boxX, boxY, boxW, boxH, 10.0f);
+    addRoundedRectPath(boxPath, boxX, boxY, boxW, boxH, rad);
     BYTE bgAlpha = isPeek ? 222 : 242;
     Gdiplus::LinearGradientBrush bgBrush(
         Gdiplus::PointF(boxX, boxY),
@@ -965,23 +1098,23 @@ static void drawSmartBubble(Gdiplus::Graphics& g, const std::wstring& text, cons
     );
     g.FillPath(&bgBrush, &boxPath);
 
-    Gdiplus::Pen borderPen(accent, 1.8f);
+    Gdiplus::Pen borderPen(accent, 1.8f * d);
     g.DrawPath(&borderPen, &boxPath);
 
     // Pointer triangle
     float cx = static_cast<float>(winW) * 0.5f;
     Gdiplus::PointF tri[3] = {
-        {cx - 6.0f, boxY + boxH - 0.5f},
-        {cx + 6.0f, boxY + boxH - 0.5f},
-        {cx, boxY + boxH + 6.5f},
+        {cx - 6.0f * d, boxY + boxH - 0.5f * d},
+        {cx + 6.0f * d, boxY + boxH - 0.5f * d},
+        {cx, boxY + boxH + 6.5f * d},
     };
     Gdiplus::SolidBrush triFill(Gdiplus::Color(bgAlpha, 15, 22, 36));
     g.FillPolygon(&triFill, tri, 3);
-    g.DrawLine(&borderPen, cx - 5.5f, boxY + boxH, cx, boxY + boxH + 6.5f);
-    g.DrawLine(&borderPen, cx + 5.5f, boxY + boxH, cx, boxY + boxH + 6.5f);
+    g.DrawLine(&borderPen, cx - 5.5f * d, boxY + boxH, cx, boxY + boxH + 6.5f * d);
+    g.DrawLine(&borderPen, cx + 5.5f * d, boxY + boxH, cx, boxY + boxH + 6.5f * d);
 
     Gdiplus::SolidBrush textBrush(Gdiplus::Color(255, 248, 250, 252));
-    Gdiplus::RectF textRect(boxX + 9.0f, boxY + 6.0f, boxW - 18.0f, boxH - 12.0f);
+    Gdiplus::RectF textRect(boxX + 9.0f * d, boxY + 6.0f * d, boxW - 18.0f * d, boxH - 12.0f * d);
     g.DrawString(text.c_str(), -1, &font, textRect, &fmt, &textBrush);
 }
 
@@ -1488,7 +1621,7 @@ static void renderOverlayFrame() {
 
     int targetW = g_winW;
     int targetH = g_winH;
-    computeWindowDims(st.petScale, targetW, targetH);
+    computeWindowDims(st.petScale, g_dpiScale, targetW, targetH);
     g_winW = targetW;
     g_winH = targetH;
 
@@ -1521,12 +1654,12 @@ static void renderOverlayFrame() {
             }
         }
 
-        float petSize = 84.0f * clampScale(st.petScale);
+        float petSize = 84.0f * clampScale(st.petScale) * g_dpiScale;
         float cx = static_cast<float>(targetW) * 0.5f;
-        float baseY = static_cast<float>(targetH) - 10.0f;
+        float baseY = static_cast<float>(targetH) - 10.0f * g_dpiScale;
 
         if (st.renderStyle == "pixel") {
-            drawPixelPet(g, st, cs, pal, cx, baseY, 96.0f * clampScale(st.petScale));
+            drawPixelPet(g, st, cs, pal, cx, baseY, 96.0f * clampScale(st.petScale) * g_dpiScale);
         } else {
             drawSmoothPet(g, st, pal, cx, baseY, petSize, g_animTime);
         }
@@ -1540,7 +1673,8 @@ static void renderOverlayFrame() {
             isPeek = true;
         }
         if (!displayText.empty()) {
-            drawSmartBubble(g, utf8ToWide(displayText), st.mood, isPeek, st.taskActive, targetW, static_cast<float>(BUBBLE_ZONE_H) - 4.0f);
+            drawSmartBubble(g, utf8ToWide(displayText), st.mood, isPeek, st.taskActive, targetW,
+                            static_cast<float>(BUBBLE_ZONE_H) * g_dpiScale - 4.0f * g_dpiScale, g_dpiScale);
         }
     }
 
@@ -1563,7 +1697,7 @@ static void applyLocalScaleChange(HWND hwnd, float newScale) {
     g_state.petScale = clamped;
     LeaveCriticalSection(&g_cs);
 
-    computeWindowDims(clamped, g_winW, g_winH);
+    computeWindowDims(clamped, g_dpiScale, g_winW, g_winH);
     g_lastPlacedX = INT_MIN;
     syncWithAntigravityWindow(hwnd);
     renderOverlayFrame();
@@ -1623,15 +1757,25 @@ static void showQuickMenu(HWND hwnd) {
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
-            SetTimer(hwnd, TIMER_ANIM, 40, nullptr);
+            g_lastAnimTick = GetTickCount64();
+            updateAnimTimer(hwnd);
             SetTimer(hwnd, TIMER_DOCK, 100, nullptr);
             return 0;
         }
         case WM_TIMER: {
             if (wParam == TIMER_ANIM) {
-                if (!IsWindowVisible(hwnd)) return 0;
-                g_animTime += 0.04f;
-                if (g_animTime > 3600.0f) g_animTime = 0.0f;
+                if (!IsWindowVisible(hwnd)) {
+                    updateAnimTimer(hwnd);
+                    return 0;
+                }
+                ULONGLONG now = GetTickCount64();
+                float dt = (g_lastAnimTick > 0 && now >= g_lastAnimTick)
+                    ? static_cast<float>(now - g_lastAnimTick) / 1000.0f
+                    : 0.04f;
+                if (dt > 0.5f) dt = 0.5f;
+                g_lastAnimTick = now;
+                g_animTime += dt;
+                if (g_animTime > 3600.0f) g_animTime = std::fmod(g_animTime, 3600.0f);
                 g_animFrame = static_cast<int>(g_animTime / 0.42f) % 2;
                 renderOverlayFrame();
             } else if (wParam == TIMER_DOCK) {
@@ -1647,7 +1791,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             int nextW = g_winW;
             int nextH = g_winH;
-            computeWindowDims(st.petScale, nextW, nextH);
+            computeWindowDims(st.petScale, g_dpiScale, nextW, nextH);
             bool sizeChanged = (nextW != g_winW || nextH != g_winH);
             g_winW = nextW;
             g_winH = nextH;
@@ -1667,6 +1811,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             } else if (st.sfxSeq > g_lastPlayedSfxSeq) {
                 g_lastPlayedSfxSeq = st.sfxSeq;
             }
+            updateAnimTimer(hwnd);
             renderOverlayFrame();
             return 0;
         }
@@ -1738,8 +1883,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     if (g_lastAgyHwnd && IsWindow(g_lastAgyHwnd)) {
                         RECT agyRect{};
                         if (GetWindowRect(g_lastAgyHwnd, &agyRect)) {
-                            g_offsetX = r.left - (agyRect.right - g_winW);
-                            g_offsetY = r.top - (agyRect.bottom - g_winH);
+                            int physOffX = r.left - (agyRect.right - g_winW);
+                            int physOffY = r.top - (agyRect.bottom - g_winH);
+                            g_offsetX = static_cast<int>(std::round(static_cast<float>(physOffX) / g_dpiScale));
+                            g_offsetY = static_cast<int>(std::round(static_cast<float>(physOffY) / g_dpiScale));
                             g_lastPlacedX = r.left;
                             g_lastPlacedY = r.top;
                             char body[128];
@@ -1786,12 +1933,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         }
+        case WM_DPICHANGED_MSG: {
+            UINT newDpi = LOWORD(wParam);
+            if (newDpi > 0) {
+                g_dpiScale = clampDpiScale(static_cast<float>(newDpi) / 96.0f);
+                PetVisualState st;
+                EnterCriticalSection(&g_cs);
+                st = g_state;
+                LeaveCriticalSection(&g_cs);
+                computeWindowDims(st.petScale, g_dpiScale, g_winW, g_winH);
+                g_lastPlacedX = INT_MIN;
+                syncWithAntigravityWindow(hwnd);
+                renderOverlayFrame();
+            }
+            return 0;
+        }
         case WM_CLOSE: {
             DestroyWindow(hwnd);
             return 0;
         }
         case WM_DESTROY: {
-            KillTimer(hwnd, TIMER_ANIM);
+            if (g_animIntervalMs != 0) {
+                KillTimer(hwnd, TIMER_ANIM);
+                g_animIntervalMs = 0;
+            }
             KillTimer(hwnd, TIMER_DOCK);
             if (g_dibBmp) {
                 DeleteObject(g_dibBmp);
@@ -1811,6 +1976,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         CloseHandle(hMutex);
         return 0;
     }
+
+    enableDpiAwareness();
 
     Gdiplus::GdiplusStartupInput gdiInput;
     ULONG_PTR gdiToken = 0;
@@ -1845,7 +2012,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     loadSpritesFile(g_spritesPath);
-    computeWindowDims(1.0f, g_winW, g_winH);
+    g_dpiScale = queryWindowDpiScale(nullptr);
+    computeWindowDims(1.0f, g_dpiScale, g_winW, g_winH);
 
     InitializeCriticalSection(&g_cs);
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);

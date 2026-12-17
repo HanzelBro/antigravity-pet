@@ -84,6 +84,8 @@ const I18N = {
   },
 };
 
+const LOGICAL_CANVAS = 272;
+let currentCanvasDpr = 0;
 let currentState = null;
 let animFrame = 0;
 let animTime = 0;
@@ -92,9 +94,27 @@ let lastPlayedSfxSeq = 0;
 let audioCtx = null;
 let hostCaps = {};
 let scaleDebounceTimer = null;
+let lastRenderedKey = '';
+let lastCatalogKey = '';
+let rafId = 0;
+const reducedMotionQuery = window.matchMedia
+  ? window.matchMedia('(prefers-reduced-motion: reduce)')
+  : null;
 
 const canvas = document.getElementById('pet-canvas');
 const ctx = canvas.getContext('2d');
+
+function syncCanvasDpr() {
+  const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 3);
+  const targetPx = Math.round(136 * dpr);
+  if (canvas.width !== targetPx || canvas.height !== targetPx || currentCanvasDpr !== dpr) {
+    canvas.width = targetPx;
+    canvas.height = targetPx;
+    currentCanvasDpr = dpr;
+  }
+  const scale = targetPx / LOGICAL_CANVAS;
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+}
 
 function play8BitSfx(type) {
   try {
@@ -348,8 +368,8 @@ function drawSmoothAccessoryCanvas(c, accId, headCx, headCy, s) {
 }
 
 function drawSmoothPetCanvas(charId, colors, mood, accessory) {
-  const w = canvas.width;
-  const h = canvas.height;
+  const w = LOGICAL_CANVAS;
+  const h = LOGICAL_CANVAS;
   ctx.clearRect(0, 0, w, h);
   ctx.imageSmoothingEnabled = true;
 
@@ -662,7 +682,7 @@ function drawSmoothPetCanvas(charId, colors, mood, accessory) {
 function drawPixelPetCanvas(charData, colors, mood, accessory) {
   const frames = charData.states[mood] || charData.states.idle;
   const grid = frames[animFrame % frames.length];
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.clearRect(0, 0, LOGICAL_CANVAS, LOGICAL_CANVAS);
   ctx.imageSmoothingEnabled = false;
 
   ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
@@ -699,6 +719,7 @@ function drawPixelPetCanvas(charData, colors, mood, accessory) {
 
 function drawSprite() {
   if (!currentState) return;
+  syncCanvasDpr();
   const charId = currentState.character || 'astro';
   const charData = SPRITES.characters[charId] || SPRITES.characters.astro;
   const palettes = charData.palettes || [];
@@ -813,6 +834,19 @@ function renderTaskTracker(nextState, t) {
 function renderState(nextState) {
   if (!nextState) return;
   const isFirst = currentState === null;
+  const stateKey = JSON.stringify([
+    nextState.updatedAt,
+    nextState.overlayConnected,
+    nextState.bubbleText,
+    nextState.mood,
+    nextState.sfxSeq,
+    nextState.petScale,
+    nextState.renderStyle,
+    Boolean(hostCaps?.message),
+    Boolean(hostCaps?.updateModelContext),
+  ]);
+  if (!isFirst && stateKey === lastRenderedKey) return;
+  lastRenderedKey = stateKey;
   currentState = nextState;
 
   if (isFirst) {
@@ -903,45 +937,50 @@ function renderState(nextState) {
   document.getElementById('btn-overlay').textContent = nextState.overlayEnabled ? t.ovToggleOn : t.ovToggleOff;
   document.getElementById('btn-autostart').textContent = nextState.overlayAutoStart ? t.autoOn : t.autoOff;
 
-  // Character Buttons
-  const charList = document.getElementById('char-list');
-  charList.innerHTML = '';
-  for (const [id, c] of Object.entries(SPRITES.characters)) {
-    const btn = document.createElement('button');
-    btn.textContent = c.name;
-    btn.classList.toggle('active', id === nextState.character);
-    btn.onclick = () => runAction({ action: 'set_character', character: id });
-    charList.appendChild(btn);
-  }
+  const catalogKey = `${nextState.character}|${nextState.palette}|${nextState.accessory}|${nextState.level}|${nextState.language}`;
+  if (isFirst || catalogKey !== lastCatalogKey) {
+    lastCatalogKey = catalogKey;
 
-  // Palette Buttons
-  const palList = document.getElementById('palette-list');
-  palList.innerHTML = '';
-  for (const p of charObj.palettes || []) {
-    const unlocked = nextState.level >= (p.unlockLevel || 1);
-    const btn = document.createElement('button');
-    const dot = document.createElement('span');
-    dot.className = 'swatch-dot';
-    dot.style.background = p.colors?.['1'] || '#fff';
-    btn.appendChild(dot);
-    btn.appendChild(document.createTextNode(unlocked ? p.name : `${p.name} (Lv.${p.unlockLevel})`));
-    btn.disabled = !unlocked;
-    btn.classList.toggle('active', p.id === nextState.palette);
-    btn.onclick = () => runAction({ action: 'set_palette', palette: p.id });
-    palList.appendChild(btn);
-  }
+    // Character Buttons
+    const charList = document.getElementById('char-list');
+    charList.innerHTML = '';
+    for (const [id, c] of Object.entries(SPRITES.characters)) {
+      const btn = document.createElement('button');
+      btn.textContent = c.name;
+      btn.classList.toggle('active', id === nextState.character);
+      btn.onclick = () => runAction({ action: 'set_character', character: id });
+      charList.appendChild(btn);
+    }
 
-  // Accessories
-  const accList = document.getElementById('acc-list');
-  accList.innerHTML = '';
-  for (const [id, acc] of Object.entries(SPRITES.accessories || {})) {
-    const unlocked = nextState.level >= (acc.unlockLevel || 1);
-    const btn = document.createElement('button');
-    btn.textContent = unlocked ? acc.name : `${acc.name} (Lv.${acc.unlockLevel})`;
-    btn.disabled = !unlocked;
-    btn.classList.toggle('active', id === nextState.accessory);
-    btn.onclick = () => runAction({ action: 'set_accessory', accessory: id });
-    accList.appendChild(btn);
+    // Palette Buttons
+    const palList = document.getElementById('palette-list');
+    palList.innerHTML = '';
+    for (const p of charObj.palettes || []) {
+      const unlocked = nextState.level >= (p.unlockLevel || 1);
+      const btn = document.createElement('button');
+      const dot = document.createElement('span');
+      dot.className = 'swatch-dot';
+      dot.style.background = p.colors?.['1'] || '#fff';
+      btn.appendChild(dot);
+      btn.appendChild(document.createTextNode(unlocked ? p.name : `${p.name} (Lv.${p.unlockLevel})`));
+      btn.disabled = !unlocked;
+      btn.classList.toggle('active', p.id === nextState.palette);
+      btn.onclick = () => runAction({ action: 'set_palette', palette: p.id });
+      palList.appendChild(btn);
+    }
+
+    // Accessories
+    const accList = document.getElementById('acc-list');
+    accList.innerHTML = '';
+    for (const [id, acc] of Object.entries(SPRITES.accessories || {})) {
+      const unlocked = nextState.level >= (acc.unlockLevel || 1);
+      const btn = document.createElement('button');
+      btn.textContent = unlocked ? acc.name : `${acc.name} (Lv.${acc.unlockLevel})`;
+      btn.disabled = !unlocked;
+      btn.classList.toggle('active', id === nextState.accessory);
+      btn.onclick = () => runAction({ action: 'set_accessory', accessory: id });
+      accList.appendChild(btn);
+    }
   }
 
   // Quick Actions visibility gated by host capabilities
@@ -1066,18 +1105,52 @@ document.getElementById('btn-attach-ctx').onclick = async () => {
 };
 
 let lastRafTs = 0;
+function getFrameIntervalMs() {
+  if (currentState?.renderStyle === 'pixel' || reducedMotionQuery?.matches) return 420;
+  if (currentState?.mood === 'sleep') return 120;
+  if (currentState?.mood === 'idle') return 66;
+  return 34;
+}
+
 function animLoop(ts) {
-  if (ts - lastRafTs >= 34) {
-    const dt = lastRafTs ? Math.min(0.1, (ts - lastRafTs) / 1000) : 0.034;
+  if (document.hidden) {
+    rafId = 0;
+    return;
+  }
+  const intervalMs = getFrameIntervalMs();
+  if (ts - lastRafTs >= intervalMs) {
+    const dt = lastRafTs ? Math.min(0.5, (ts - lastRafTs) / 1000) : intervalMs / 1000;
     lastRafTs = ts;
     animTime += dt;
     animFrame = Math.floor(animTime / 0.42) % 2;
     drawSprite();
   }
-  requestAnimationFrame(animLoop);
+  rafId = requestAnimationFrame(animLoop);
 }
-requestAnimationFrame(animLoop);
+
+function startAnimLoop() {
+  if (!rafId && !document.hidden) {
+    lastRafTs = 0;
+    rafId = requestAnimationFrame(animLoop);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  } else {
+    startAnimLoop();
+    pollState();
+  }
+});
+
+startAnimLoop();
 
 setInterval(() => {
-  pollState();
+  if (!document.hidden) {
+    pollState();
+  }
 }, 1500);
