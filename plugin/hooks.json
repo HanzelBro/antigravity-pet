@@ -1,16 +1,16 @@
-﻿{
+{
   "antigravity-pet-activity": {
     "SessionStart": [
       {
         "type": "command",
-        "command": "bin\\pet-hook.exe",
+        "command": "node server/pet-hook.mjs",
         "timeout": 3
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "bin\\pet-hook.exe",
+        "command": "node server/pet-hook.mjs",
         "timeout": 3
       }
     ],
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bin\\pet-hook.exe",
+            "command": "node server/pet-hook.mjs",
             "timeout": 3
           }
         ]
@@ -29,14 +29,14 @@
     "PostInvocation": [
       {
         "type": "command",
-        "command": "bin\\pet-hook.exe",
+        "command": "node server/pet-hook.mjs",
         "timeout": 3
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "bin\\pet-hook.exe",
+        "command": "node server/pet-hook.mjs",
         "timeout": 3
       }
     ]

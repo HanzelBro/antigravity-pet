@@ -5,6 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { classifyTool } from '../server/state-engine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,14 +13,16 @@ const repoRoot = path.resolve(__dirname, '..');
 
 const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pet-test-'));
 const serverPath = path.join(repoRoot, 'server', 'mcp-server.mjs');
+const hookScriptPath = path.join(repoRoot, 'server', 'pet-hook.mjs');
 const hookExe = path.join(repoRoot, 'dist', 'bin', 'pet-hook.exe');
 const overlayExe = path.join(repoRoot, 'dist', 'bin', 'pet-overlay.exe');
 const spritesPath = path.join(repoRoot, 'shared', 'pet-sprites.json');
+const IS_WINDOWS = process.platform === 'win32';
 
-function runHook(payloadObj) {
+function runHookWith(command, args, payloadObj, dataDir = tempDataDir) {
   return new Promise((resolve, reject) => {
-    const child = spawn(hookExe, [], {
-      env: { ...process.env, PLUGIN_DATA: tempDataDir },
+    const child = spawn(command, args, {
+      env: { ...process.env, PLUGIN_DATA: dataDir },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let out = '';
@@ -34,6 +37,14 @@ function runHook(payloadObj) {
   });
 }
 
+function runHook(payloadObj) {
+  return runHookWith(process.execPath, [hookScriptPath], payloadObj);
+}
+
+function runHookExe(payloadObj) {
+  return runHookWith(hookExe, [], payloadObj);
+}
+
 async function waitFor(fn, timeoutMs = 4000, stepMs = 80) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -45,6 +56,7 @@ async function waitFor(fn, timeoutMs = 4000, stepMs = 80) {
 }
 
 let serverProc = null;
+let secondaryProc = null;
 let overlayProc = null;
 
 try {
@@ -112,6 +124,7 @@ try {
   assert.equal(openRes.structuredContent.renderStyle, 'smooth');
   assert.equal(openRes.structuredContent.petScale, 1);
   assert.equal(openRes.structuredContent.muted, true);
+  assert.equal(openRes.structuredContent.overlaySupported, IS_WINDOWS);
 
   await rpc('tools/call', { name: 'pet_say', arguments: { text: 'Halo dunia test!', mood: 'happy' } });
   const reactRes = await rpc('tools/call', { name: 'pet_react', arguments: { mood: 'celebrate' } });
@@ -142,6 +155,17 @@ try {
   const resetOffRes = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'reset_offset' } });
   assert.deepEqual(resetOffRes.structuredContent.overlayOffset, { dx: -18, dy: -12 });
 
+  // Dock mode state & action tests
+  assert.equal(openRes.structuredContent.overlayDockMode, 'docked');
+  const dockStandalone = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_overlay_dock_mode', mode: 'standalone' } });
+  assert.equal(dockStandalone.structuredContent.overlayDockMode, 'standalone');
+  const dockDocked = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_overlay_dock_mode', mode: 'docked' } });
+  assert.equal(dockDocked.structuredContent.overlayDockMode, 'docked');
+  const dockToggleOn = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_overlay_dock_mode' } });
+  assert.equal(dockToggleOn.structuredContent.overlayDockMode, 'standalone');
+  const dockToggleOff = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_overlay_dock_mode' } });
+  assert.equal(dockToggleOff.structuredContent.overlayDockMode, 'docked');
+
   const bridgeJson = await waitFor(() => {
     const p = path.join(tempDataDir, 'bridge.json');
     return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null;
@@ -158,7 +182,17 @@ try {
   });
   assert.equal(crossOriginRes.status, 403, 'Cross-origin request must return 403');
 
-  // 6. Test pet-hook.exe automatic Task Tracker & lifecycle events
+  // 6. Test cross-OS server/pet-hook.mjs automatic Task Tracker & lifecycle events
+  const missingBridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pet-nobridge-'));
+  try {
+    const hkMissing = await runHookWith(process.execPath, [hookScriptPath], { hookEventName: 'SessionStart' }, missingBridgeDir);
+    assert.equal(hkMissing.code, 0);
+    assert.equal(hkMissing.out, '{}');
+    assert.equal(hkMissing.err, '');
+  } finally {
+    fs.rmSync(missingBridgeDir, { recursive: true, force: true });
+  }
+
   const hkStart = await runHook({ hookEventName: 'SessionStart' });
   assert.equal(hkStart.code, 0);
   assert.equal(hkStart.out, '{}');
@@ -243,44 +277,204 @@ try {
   const statusTool = await rpc('tools/call', { name: 'pet_get_status', arguments: {} });
   assert.ok(statusTool.content[0].text.includes('Style: smooth') && statusTool.content[0].text.includes('135%'));
 
-  // Verify pet-state.json persisted
-  await waitFor(() => fs.existsSync(path.join(tempDataDir, 'pet-state.json')));
+  // 6b. Pattern-based dynamic tool matcher unit & E2E tests
+  assert.equal(classifyTool('mcp_agy-fast_fast_apply_edits'), 'coding');
+  assert.equal(classifyTool('mcp_agy-fast_fast_run_checks'), 'terminal');
+  assert.equal(classifyTool('mcp_agy-fast_fast_batch_search'), 'inspect');
+  assert.equal(classifyTool('custom_browser_navigate'), 'browsing');
+  assert.equal(classifyTool('web_search'), 'browsing');
+  assert.equal(classifyTool('search_web'), 'browsing');
+  assert.equal(classifyTool('custom_confirm_dialog'), 'approval');
+  assert.equal(classifyTool('run_workflow'), 'subagent');
 
-  // 7. Spawn real pet-overlay.exe and verify SSE connection, RAM footprint, and auto-exit
-  overlayProc = spawn(overlayExe, ['--port', String(bridgeJson.port), '--sprites', spritesPath], {
-    env: { ...process.env, PLUGIN_DATA: tempDataDir },
-    stdio: 'ignore',
-    windowsHide: false,
+  // Advance past Lv.1->Lv.2 (86 + 15 -> 1/160 XP) so 6b hooks don't trigger a levelup override mid-sequence
+  const preLevelUp = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'snack' } });
+  assert.ok(preLevelUp.structuredContent.level >= 2 && preLevelUp.structuredContent.xpToNext >= 160);
+
+  // Start a new turn so tracker.steps from the previous turn is cleared
+  await runHook({
+    hookEventName: 'PreInvocation',
+    lastUserInput: 'Verify dynamic tool matcher',
   });
 
-  const healthConnected = await waitFor(async () => {
-    const h = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/health`, { headers: authHeaders })).json();
-    return h.overlayConnected ? h : null;
-  }, 5000);
-  assert.equal(healthConnected.overlayConnected, true);
+  const hkFastEdit = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: {
+      name: 'mcp_agy-fast_fast_apply_edits',
+      args: { edits: [{ path: 'C:\\repo\\alpha.mjs' }, { path: 'C:\\repo\\beta.mjs' }] },
+    },
+  });
+  assert.equal(hkFastEdit.code, 0);
+  const stateFastEdit = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(stateFastEdit.mood, 'coding');
+  assert.ok(stateFastEdit.bubbleText.includes('alpha.mjs (+1)'), `Unexpected fast edit bubble: ${stateFastEdit.bubbleText}`);
 
-  // Measure pet-overlay.exe RAM usage
-  const memOut = execSync(
-    `powershell -NoProfile -Command "(Get-Process -Id ${overlayProc.pid}).WorkingSet64"`,
-    { encoding: 'utf8' },
-  ).trim();
-  const workingSetMB = Number(memOut) / (1024 * 1024);
-  console.log(`pet-overlay.exe WorkingSet RAM: ${workingSetMB.toFixed(2)} MB`);
-  assert.ok(workingSetMB > 0 && workingSetMB < 28, `Unexpected overlay RAM usage: ${workingSetMB.toFixed(2)} MB`);
+  const hkFastCheck = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: {
+      name: 'mcp_agy-fast_fast_run_checks',
+      args: { commands: [{ name: 'typecheck', command: 'tsc --noEmit' }] },
+    },
+  });
+  assert.equal(hkFastCheck.code, 0);
+  const stateFastCheck = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(stateFastCheck.mood, 'terminal');
+  assert.ok(stateFastCheck.bubbleText.includes('typecheck'), `Unexpected fast check bubble: ${stateFastCheck.bubbleText}`);
 
-  // Close MCP server stdin -> must send shutdown SSE and cause overlay to exit cleanly
-  const overlayExited = new Promise((resolve) => overlayProc.once('exit', (code) => resolve(code)));
-  serverProc.stdin.end();
-  const ovCode = await Promise.race([
-    overlayExited,
-    new Promise((_, rej) => setTimeout(() => rej(new Error('Overlay did not exit after server shutdown')), 5000)),
+  const hkFastSearch = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: {
+      name: 'mcp_agy-fast_fast_batch_search',
+      args: { queries: [{ pattern: 'classifyTool' }] },
+    },
+  });
+  assert.equal(hkFastSearch.code, 0);
+  const stateFastSearch = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(stateFastSearch.mood, 'thinking');
+  assert.ok(stateFastSearch.bubbleText.includes('classifyTool'), `Unexpected fast search bubble: ${stateFastSearch.bubbleText}`);
+
+  const hkBrowserNav = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: {
+      name: 'custom_browser_navigate',
+      args: { url: 'https://example.com/docs' },
+    },
+  });
+  assert.equal(hkBrowserNav.code, 0);
+  const stateBrowserNav = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(stateBrowserNav.mood, 'browsing');
+  assert.ok(stateBrowserNav.bubbleText.includes('example.com/docs'), `Unexpected browser bubble: ${stateBrowserNav.bubbleText}`);
+
+  assert.equal(stateBrowserNav.stats.edits, 2);
+  assert.equal(stateBrowserNav.stats.commands, 3);
+
+  // 6c. Multi-instance bridge safety (secondary forwards to primary without clobbering bridge.json)
+  secondaryProc = spawn(
+    'node',
+    [serverPath, `--data-dir=${tempDataDir}`, `--plugin-root=${repoRoot}`, '--no-overlay'],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  let secondaryStderr = '';
+  secondaryProc.stderr.on('data', (d) => (secondaryStderr += d.toString()));
+
+  const secPending = new Map();
+  let secNextId = 1;
+  const secRl = readline.createInterface({ input: secondaryProc.stdout });
+  secRl.on('line', (line) => {
+    const msg = JSON.parse(line);
+    if (msg.id && secPending.has(msg.id)) {
+      const { resolve, reject } = secPending.get(msg.id);
+      secPending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message));
+      else resolve(msg.result);
+    }
+  });
+  const secRpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = secNextId++;
+      secPending.set(id, { resolve, reject });
+      secondaryProc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  await secRpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'verify-secondary', version: '1.0' } });
+  secondaryProc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+  const bridgeAfterSec = JSON.parse(fs.readFileSync(path.join(tempDataDir, 'bridge.json'), 'utf8'));
+  assert.deepEqual(bridgeAfterSec, bridgeJson, 'Secondary must not overwrite bridge.json');
+
+  const secSayRes = await secRpc('tools/call', { name: 'pet_say', arguments: { text: 'Halo dari secondary!', mood: 'happy' } });
+  assert.equal(secSayRes.structuredContent.bubbleText, 'Halo dari secondary!');
+  const primaryAfterSecSay = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(primaryAfterSecSay.bubbleText, 'Halo dari secondary!');
+
+  const bridgeAfterSecCall = JSON.parse(fs.readFileSync(path.join(tempDataDir, 'bridge.json'), 'utf8'));
+  assert.deepEqual(bridgeAfterSecCall, bridgeJson, 'Secondary must not overwrite bridge.json after startBridge completes');
+
+  const secPetRes = await secRpc('tools/call', { name: 'pet_app_action', arguments: { action: 'pet' } });
+  assert.equal(secPetRes.structuredContent.stats.pets, 2);
+
+  const primaryAfterSec = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(primaryAfterSec.stats.pets, 2);
+
+  const secExited = new Promise((resolve) => secondaryProc.once('exit', (code) => resolve(code)));
+  secondaryProc.stdin.end();
+  const secExitCode = await Promise.race([
+    secExited,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('Secondary did not exit cleanly')), 4000)),
   ]);
-  console.log(`pet-overlay.exe exited cleanly with code ${ovCode}`);
+  secondaryProc = null;
+  assert.equal(secExitCode, 0);
+  assert.equal(secondaryStderr.trim(), '', `Unexpected secondary stderr: ${secondaryStderr}`);
+
+  const bridgeAfterSecExit = JSON.parse(fs.readFileSync(path.join(tempDataDir, 'bridge.json'), 'utf8'));
+  assert.deepEqual(bridgeAfterSecExit, bridgeJson, 'Shutting down secondary must preserve primary bridge.json');
+  const primaryHealthStillOk = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/health`, { headers: authHeaders })).json();
+  assert.equal(primaryHealthStillOk.ok, true);
+
+  // Verify pet-state.json persisted and overlaySupported is not persisted as stale config
+  const persistedRaw = await waitFor(() => {
+    const p = path.join(tempDataDir, 'pet-state.json');
+    return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null;
+  });
+  assert.equal('overlaySupported' in persistedRaw, false, 'overlaySupported must be computed dynamically, not persisted');
+
+  // 7. Windows-only native binary verification (pet-hook.exe + pet-overlay.exe)
+  if (IS_WINDOWS) {
+    const beforeExeToolCalls = (await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json()).stats.toolCalls;
+    const hkExeRes = await runHookExe({
+      hookEventName: 'PostToolUse',
+      toolCall: { name: 'read_file', args: { Path: 'C:\\repo\\README.md' } },
+    });
+    assert.equal(hkExeRes.code, 0);
+    assert.equal(hkExeRes.out, '{}');
+    const afterExeState = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+    assert.equal(afterExeState.stats.toolCalls, beforeExeToolCalls + 1);
+
+    overlayProc = spawn(overlayExe, ['--port', String(bridgeJson.port), '--sprites', spritesPath], {
+      env: { ...process.env, PLUGIN_DATA: tempDataDir },
+      stdio: 'ignore',
+      windowsHide: false,
+    });
+
+    const healthConnected = await waitFor(async () => {
+      const h = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/health`, { headers: authHeaders })).json();
+      return h.overlayConnected ? h : null;
+    }, 5000);
+    assert.equal(healthConnected.overlayConnected, true);
+
+    // Measure pet-overlay.exe RAM usage
+    const memOut = execSync(
+      `powershell -NoProfile -Command "(Get-Process -Id ${overlayProc.pid}).WorkingSet64"`,
+      { encoding: 'utf8' },
+    ).trim();
+    const workingSetMB = Number(memOut) / (1024 * 1024);
+    console.log(`pet-overlay.exe WorkingSet RAM: ${workingSetMB.toFixed(2)} MB`);
+    assert.ok(workingSetMB > 0 && workingSetMB < 28, `Unexpected overlay RAM usage: ${workingSetMB.toFixed(2)} MB`);
+
+    // Close MCP server stdin -> must send shutdown SSE and cause overlay to exit cleanly
+    const overlayExited = new Promise((resolve) => overlayProc.once('exit', (code) => resolve(code)));
+    serverProc.stdin.end();
+    const ovCode = await Promise.race([
+      overlayExited,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Overlay did not exit after server shutdown')), 5000)),
+    ]);
+    console.log(`pet-overlay.exe exited cleanly with code ${ovCode}`);
+  } else {
+    const serverExited = new Promise((resolve) => serverProc.once('exit', (code) => resolve(code)));
+    serverProc.stdin.end();
+    const srvCode = await Promise.race([
+      serverExited,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Server did not exit cleanly')), 5000)),
+    ]);
+    assert.equal(srvCode, 0);
+    console.log('Non-Windows platform: skipped native .exe overlay tests');
+  }
   assert.equal(serverStderr.trim(), '', `Unexpected server stderr: ${serverStderr}`);
 
   console.log('ALL END-TO-END VERIFICATIONS PASSED!');
 } finally {
   try { overlayProc?.kill(); } catch {}
+  try { secondaryProc?.kill(); } catch {}
   try { serverProc?.kill(); } catch {}
   fs.rmSync(tempDataDir, { recursive: true, force: true });
 }

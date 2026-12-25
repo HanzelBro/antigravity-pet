@@ -45,8 +45,14 @@ Copy-Item (Join-Path $RepoRoot "plugin\hooks.json") (Join-Path $TargetDir "hooks
 Copy-Item (Join-Path $RepoRoot "plugin\rules\AGENTS.md") (Join-Path $TargetDir "rules\AGENTS.md") -Force
 Copy-Item (Join-Path $RepoRoot "plugin\assets\logo.svg") (Join-Path $TargetDir "assets\logo.svg") -Force
 
+$PetHookSrc = Join-Path $RepoRoot "server\pet-hook.mjs"
+if (-not (Test-Path $PetHookSrc)) {
+    throw "Required file missing: $PetHookSrc"
+}
+
 Copy-Item (Join-Path $RepoRoot "server\mcp-server.mjs") (Join-Path $TargetDir "server\mcp-server.mjs") -Force
 Copy-Item (Join-Path $RepoRoot "server\state-engine.mjs") (Join-Path $TargetDir "server\state-engine.mjs") -Force
+Copy-Item $PetHookSrc (Join-Path $TargetDir "server\pet-hook.mjs") -Force
 Copy-Item (Join-Path $RepoRoot "shared\pet-sprites.json") (Join-Path $TargetDir "shared\pet-sprites.json") -Force
 Copy-Item (Join-Path $RepoRoot "dist\panel.html") (Join-Path $TargetDir "ui\panel.html") -Force
 Copy-Item (Join-Path $RepoRoot "dist\bin\pet-hook.exe") (Join-Path $TargetDir "bin\pet-hook.exe") -Force

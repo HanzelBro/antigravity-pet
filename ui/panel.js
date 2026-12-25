@@ -35,6 +35,8 @@ const I18N = {
     emptyBubble: 'Siap nemenin ngoding!',
     overlayOn: 'Overlay: Aktif',
     overlayOff: 'Overlay: Mati',
+    overlayWinOnly: 'Overlay: Khusus Win',
+    overlayUnsupportedTip: 'Overlay desktop hanya tersedia di Windows 10/11',
     langLabel: '🌐 Bahasa: ID',
     sfxMute: '🔇 SFX: Mute',
     sfxOn: '🔊 SFX: Aktif',
@@ -42,6 +44,8 @@ const I18N = {
     ovToggleOff: '🪟 Overlay: Mati',
     autoOn: '🚀 Auto-Start: Nyala',
     autoOff: '🚀 Auto-Start: Mati',
+    dockDocked: '📌 Mode: Dock',
+    dockStandalone: '📌 Mode: Standalone',
     ctxAttached: 'Status pet ditambahkan ke konteks pesan berikutnya.',
   },
   en: {
@@ -73,6 +77,8 @@ const I18N = {
     emptyBubble: 'Ready to code with you!',
     overlayOn: 'Overlay: Live',
     overlayOff: 'Overlay: Off',
+    overlayWinOnly: 'Overlay: Win Only',
+    overlayUnsupportedTip: 'Desktop overlay is available on Windows 10/11 only',
     langLabel: '🌐 Language: EN',
     sfxMute: '🔇 SFX: Muted',
     sfxOn: '🔊 SFX: On',
@@ -80,6 +86,8 @@ const I18N = {
     ovToggleOff: '🪟 Overlay: Off',
     autoOn: '🚀 Auto-Start: On',
     autoOff: '🚀 Auto-Start: Off',
+    dockDocked: '📌 Mode: Docked',
+    dockStandalone: '📌 Mode: Standalone',
     ctxAttached: 'Pet status attached to your next message context.',
   },
 };
@@ -842,6 +850,8 @@ function renderState(nextState) {
     nextState.sfxSeq,
     nextState.petScale,
     nextState.renderStyle,
+    nextState.overlayDockMode,
+    nextState.overlaySupported,
     Boolean(hostCaps?.message),
     Boolean(hostCaps?.updateModelContext),
   ]);
@@ -870,9 +880,14 @@ function renderState(nextState) {
   document.getElementById('level-badge').textContent = `Lv.${nextState.level}`;
   document.getElementById('mood-badge').textContent = nextState.mood;
 
+  const overlaySupported = nextState.overlaySupported !== false;
   const ovBadge = document.getElementById('overlay-badge');
-  ovBadge.textContent = nextState.overlayConnected ? t.overlayOn : t.overlayOff;
-  ovBadge.classList.toggle('live', Boolean(nextState.overlayConnected));
+  ovBadge.textContent = !overlaySupported
+    ? t.overlayWinOnly
+    : nextState.overlayConnected
+      ? t.overlayOn
+      : t.overlayOff;
+  ovBadge.classList.toggle('live', overlaySupported && Boolean(nextState.overlayConnected));
 
   const bubble = document.getElementById('speech-bubble');
   if (nextState.bubbleText) {
@@ -934,8 +949,18 @@ function renderState(nextState) {
 
   document.getElementById('btn-lang').textContent = t.langLabel;
   document.getElementById('btn-mute').textContent = nextState.muted ? t.sfxMute : t.sfxOn;
-  document.getElementById('btn-overlay').textContent = nextState.overlayEnabled ? t.ovToggleOn : t.ovToggleOff;
-  document.getElementById('btn-autostart').textContent = nextState.overlayAutoStart ? t.autoOn : t.autoOff;
+  const btnOverlay = document.getElementById('btn-overlay');
+  const btnAutostart = document.getElementById('btn-autostart');
+  const btnDockMode = document.getElementById('btn-dock-mode');
+  btnOverlay.textContent = nextState.overlayEnabled ? t.ovToggleOn : t.ovToggleOff;
+  btnAutostart.textContent = nextState.overlayAutoStart ? t.autoOn : t.autoOff;
+  const isStandalone = nextState.overlayDockMode === 'standalone';
+  btnDockMode.textContent = isStandalone ? t.dockStandalone : t.dockDocked;
+  btnDockMode.classList.toggle('active', isStandalone);
+  for (const btn of [btnOverlay, btnAutostart, btnDockMode]) {
+    btn.disabled = !overlaySupported;
+    btn.title = overlaySupported ? '' : t.overlayUnsupportedTip;
+  }
 
   const catalogKey = `${nextState.character}|${nextState.palette}|${nextState.accessory}|${nextState.level}|${nextState.language}`;
   if (isFirst || catalogKey !== lastCatalogKey) {
@@ -997,7 +1022,7 @@ function renderState(nextState) {
   drawSprite();
 }
 
-const app = new App({ name: 'Antigravity Pet', version: '2.0.0' }, {});
+const app = new App({ name: 'Antigravity Pet', version: '1.1.0' }, {});
 
 async function runAction(args) {
   try {
@@ -1079,6 +1104,10 @@ document.getElementById('btn-overlay').onclick = () => {
 };
 document.getElementById('btn-autostart').onclick = () => {
   runAction({ action: 'set_overlay_autostart', autoStart: !currentState?.overlayAutoStart });
+};
+document.getElementById('btn-dock-mode').onclick = () => {
+  const next = currentState?.overlayDockMode === 'standalone' ? 'docked' : 'standalone';
+  runAction({ action: 'set_overlay_dock_mode', mode: next });
 };
 
 document.getElementById('btn-chat-pet').onclick = async () => {

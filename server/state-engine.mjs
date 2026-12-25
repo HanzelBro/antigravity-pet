@@ -43,6 +43,25 @@ const INSPECT_TOOLS = new Set([
   'list_dir',
 ]);
 
+export function classifyTool(toolName) {
+  const name = String(toolName || '').trim().toLowerCase();
+  if (!name) return null;
+
+  if (APPROVAL_TOOLS.has(name)) return 'approval';
+  if (CODING_TOOLS.has(name)) return 'coding';
+  if (name === 'run_command') return 'terminal';
+  if (BROWSING_TOOLS.has(name)) return 'browsing';
+  if (INSPECT_TOOLS.has(name)) return 'inspect';
+
+  if (/ask_question|approval|confirm|notify_user|plan_mode/.test(name)) return 'approval';
+  if (/(^|[_-])(apply_edits?|edit|write|patch|replace|create_file|delete_file|refactor)/.test(name)) return 'coding';
+  if (/(^|[_-])(run_command|run_checks?|exec|shell|bash|powershell|terminal|command_status|send_command_input|run_test)/.test(name)) return 'terminal';
+  if (/browser|web_search|search_web|fetch_url|read_url|open_url|navigate/.test(name)) return 'browsing';
+  if (/(^|[_-])(read_file|read_slices|quick_outline|batch_search|grep|glob|find|search|outline|list_dir|view_file|inspect)/.test(name)) return 'inspect';
+  if (/invoke_subagent|subagent|swarm|run_workflow|delegate/.test(name)) return 'subagent';
+  return null;
+}
+
 function xpForLevel(level) {
   return 100 + Math.max(0, level - 1) * 60;
 }
@@ -139,6 +158,7 @@ export class PetStateEngine {
       muted: true,
       overlayEnabled: true,
       overlayAutoStart: true,
+      overlayDockMode: 'docked',
       overlayPos: { x: -1, y: -1 },
       overlayOffset: { dx: -18, dy: -12 },
       level: 1,
@@ -185,6 +205,7 @@ export class PetStateEngine {
         ...raw,
         renderStyle: raw?.renderStyle === 'pixel' ? 'pixel' : 'smooth',
         petScale: clamp(Math.round((Number(raw?.petScale) || 1) * 100) / 100, 0.5, 2.0),
+        overlayDockMode: raw?.overlayDockMode === 'standalone' ? 'standalone' : 'docked',
         overlayPos: {
           x: typeof raw?.overlayPos?.x === 'number' ? raw.overlayPos.x : -1,
           y: typeof raw?.overlayPos?.y === 'number' ? raw.overlayPos.y : -1,
@@ -239,6 +260,16 @@ export class PetStateEngine {
     }
   }
 
+  reloadFromDisk() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.state = this.loadInitialState();
+    this.normalizeCustomizations();
+    return this.getSnapshot();
+  }
+
   setOverlayConnected(connected) {
     const next = Boolean(connected);
     if (this.overlayConnected !== next) {
@@ -254,6 +285,7 @@ export class PetStateEngine {
       ...this.state,
       bubbleText: bubbleActive ? this.state.bubbleText : '',
       overlayConnected: this.overlayConnected,
+      overlaySupported: process.platform === 'win32',
     };
   }
 
@@ -388,11 +420,12 @@ export class PetStateEngine {
         }
         tracker.turnStats.tools = (tracker.turnStats.tools || 0) + 1;
 
-        if (CODING_TOOLS.has(toolName)) {
+        const category = classifyTool(toolName);
+        if (category === 'coding') {
           this.state.stats.edits += 1;
           tracker.turnStats.edits = (tracker.turnStats.edits || 0) + 1;
         }
-        if (toolName === 'run_command') {
+        if (category === 'terminal') {
           this.state.stats.commands += 1;
           tracker.turnStats.commands = (tracker.turnStats.commands || 0) + 1;
         }
@@ -434,12 +467,15 @@ export class PetStateEngine {
               this.state.mood = 'celebrate';
               this.setBubble(tracker.lastCompleted, 10000);
             }
-          } else if (APPROVAL_TOOLS.has(toolName)) {
+          } else if (category === 'approval') {
             this.state.mood = 'approval';
             this.setBubble(`🔔 ${this.pickDialog('approval')}`, 10000);
             this.emitSfx('approval');
-          } else if (CODING_TOOLS.has(toolName)) {
-            const fname = shortBaseName(args.Path || args.TargetFile || args.path || '');
+          } else if (category === 'coding') {
+            const rawTarget = args.Path || args.TargetFile || args.path || args.edits?.[0]?.path || '';
+            const extraCount = Array.isArray(args.edits) && args.edits.length > 1 ? args.edits.length - 1 : 0;
+            const baseName = shortBaseName(rawTarget);
+            const fname = baseName && extraCount > 0 ? `${baseName} (+${extraCount})` : baseName;
             const actionText = fname
               ? `${lang === 'en' ? 'Edited' : 'Selesai edit'} ${fname}`
               : this.pickDialog('coding');
@@ -447,8 +483,11 @@ export class PetStateEngine {
             if (fname) tracker.lastCompleted = `✓ ${actionText}`;
             this.state.mood = 'coding';
             this.setBubble(`✎ ${actionText}`, 15000);
-          } else if (toolName === 'run_command') {
-            const cmdLabel = cleanSnippet(args.toolSummary || args.CommandLine || '', 55);
+          } else if (category === 'terminal') {
+            const cmdLabel = cleanSnippet(
+              args.toolSummary || args.CommandLine || args.command || args.commands?.[0]?.name || args.commands?.[0]?.command || '',
+              55,
+            );
             const actionText = cmdLabel
               ? `${lang === 'en' ? 'Ran' : 'Selesai'}: ${cmdLabel}`
               : this.pickDialog('terminal');
@@ -456,15 +495,25 @@ export class PetStateEngine {
             if (cmdLabel) tracker.lastCompleted = `✓ ${actionText}`;
             this.state.mood = 'terminal';
             this.setBubble(`⌘ ${actionText}`, 15000);
-          } else if (BROWSING_TOOLS.has(toolName) || toolName.startsWith('browser')) {
+          } else if (category === 'browsing') {
             const q = cleanSnippet(args.query || args.Url || args.url || '', 50);
             this.state.mood = 'browsing';
             this.setBubble(
               `🌐 ${q ? `${lang === 'en' ? 'Checking' : 'Cek'}: ${q}` : this.pickDialog('browsing')}`,
               15000,
             );
-          } else if (INSPECT_TOOLS.has(toolName)) {
-            const target = shortBaseName(args.Path || args.Query || args.Pattern || '');
+          } else if (category === 'inspect') {
+            const rawTarget =
+              args.Path ||
+              args.path ||
+              args.paths?.[0] ||
+              args.Query ||
+              args.query ||
+              args.Pattern ||
+              args.pattern ||
+              args.queries?.[0]?.pattern ||
+              '';
+            const target = shortBaseName(rawTarget);
             this.state.mood = 'thinking';
             if (tracker.steps.length === 0 || !this.state.bubbleText || Date.now() >= this.state.bubbleExpiresAt) {
               this.setBubble(
@@ -472,12 +521,12 @@ export class PetStateEngine {
                 12000,
               );
             }
-          } else if (toolName === 'invoke_subagent') {
-            const role = cleanSnippet(args.Role || args.TypeName || '', 45);
+          } else if (category === 'subagent') {
+            const role = cleanSnippet(args.Role || args.TypeName || args.role || args.name || '', 45);
             this.state.mood = 'thinking';
             this.setBubble(`🤖 Subagent: ${role || 'worker'}`, 15000);
           }
-          const xpGain = CODING_TOOLS.has(toolName) ? 12 : toolName === 'run_command' ? 10 : 5;
+          const xpGain = category === 'coding' ? 12 : category === 'terminal' ? 10 : 5;
           this.addXp(xpGain, 2);
         }
         return this.commit();
@@ -648,6 +697,15 @@ export class PetStateEngine {
       case 'set_overlay_autostart': {
         const autoStart = typeof params.autoStart === 'boolean' ? params.autoStart : !this.state.overlayAutoStart;
         this.state.overlayAutoStart = autoStart;
+        return { snapshot: this.commit({ persistImmediate: true }), overlayChanged: false };
+      }
+
+      case 'set_overlay_dock_mode': {
+        const nextMode = params.mode === 'standalone' || params.mode === 'docked'
+          ? params.mode
+          : (this.state.overlayDockMode === 'standalone' ? 'docked' : 'standalone');
+        this.state.overlayDockMode = nextMode;
+        this.emitSfx('click');
         return { snapshot: this.commit({ persistImmediate: true }), overlayChanged: false };
       }
 
