@@ -1022,7 +1022,7 @@ function renderState(nextState) {
   drawSprite();
 }
 
-const app = new App({ name: 'Antigravity Pet', version: '2.0.0' }, {});
+const app = new App({ name: 'Antigravity Pet', version: '1.1.0' }, {});
 
 async function runAction(args) {
   try {

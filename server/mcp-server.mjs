@@ -711,7 +711,7 @@ async function handleRpcMessage(msg) {
           },
           serverInfo: {
             name: 'antigravity-pet',
-            version: '1.0.0',
+            version: '1.1.0',
           },
         });
       }
