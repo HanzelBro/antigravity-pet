@@ -13,14 +13,16 @@ const repoRoot = path.resolve(__dirname, '..');
 
 const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pet-test-'));
 const serverPath = path.join(repoRoot, 'server', 'mcp-server.mjs');
+const hookScriptPath = path.join(repoRoot, 'server', 'pet-hook.mjs');
 const hookExe = path.join(repoRoot, 'dist', 'bin', 'pet-hook.exe');
 const overlayExe = path.join(repoRoot, 'dist', 'bin', 'pet-overlay.exe');
 const spritesPath = path.join(repoRoot, 'shared', 'pet-sprites.json');
+const IS_WINDOWS = process.platform === 'win32';
 
-function runHook(payloadObj) {
+function runHookWith(command, args, payloadObj, dataDir = tempDataDir) {
   return new Promise((resolve, reject) => {
-    const child = spawn(hookExe, [], {
-      env: { ...process.env, PLUGIN_DATA: tempDataDir },
+    const child = spawn(command, args, {
+      env: { ...process.env, PLUGIN_DATA: dataDir },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let out = '';
@@ -33,6 +35,14 @@ function runHook(payloadObj) {
     child.on('error', reject);
     child.stdin.end(JSON.stringify(payloadObj));
   });
+}
+
+function runHook(payloadObj) {
+  return runHookWith(process.execPath, [hookScriptPath], payloadObj);
+}
+
+function runHookExe(payloadObj) {
+  return runHookWith(hookExe, [], payloadObj);
 }
 
 async function waitFor(fn, timeoutMs = 4000, stepMs = 80) {
@@ -114,6 +124,7 @@ try {
   assert.equal(openRes.structuredContent.renderStyle, 'smooth');
   assert.equal(openRes.structuredContent.petScale, 1);
   assert.equal(openRes.structuredContent.muted, true);
+  assert.equal(openRes.structuredContent.overlaySupported, IS_WINDOWS);
 
   await rpc('tools/call', { name: 'pet_say', arguments: { text: 'Halo dunia test!', mood: 'happy' } });
   const reactRes = await rpc('tools/call', { name: 'pet_react', arguments: { mood: 'celebrate' } });
@@ -171,7 +182,17 @@ try {
   });
   assert.equal(crossOriginRes.status, 403, 'Cross-origin request must return 403');
 
-  // 6. Test pet-hook.exe automatic Task Tracker & lifecycle events
+  // 6. Test cross-OS server/pet-hook.mjs automatic Task Tracker & lifecycle events
+  const missingBridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pet-nobridge-'));
+  try {
+    const hkMissing = await runHookWith(process.execPath, [hookScriptPath], { hookEventName: 'SessionStart' }, missingBridgeDir);
+    assert.equal(hkMissing.code, 0);
+    assert.equal(hkMissing.out, '{}');
+    assert.equal(hkMissing.err, '');
+  } finally {
+    fs.rmSync(missingBridgeDir, { recursive: true, force: true });
+  }
+
   const hkStart = await runHook({ hookEventName: 'SessionStart' });
   assert.equal(hkStart.code, 0);
   assert.equal(hkStart.out, '{}');
@@ -390,39 +411,64 @@ try {
   const primaryHealthStillOk = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/health`, { headers: authHeaders })).json();
   assert.equal(primaryHealthStillOk.ok, true);
 
-  // Verify pet-state.json persisted
-  await waitFor(() => fs.existsSync(path.join(tempDataDir, 'pet-state.json')));
-
-  // 7. Spawn real pet-overlay.exe and verify SSE connection, RAM footprint, and auto-exit
-  overlayProc = spawn(overlayExe, ['--port', String(bridgeJson.port), '--sprites', spritesPath], {
-    env: { ...process.env, PLUGIN_DATA: tempDataDir },
-    stdio: 'ignore',
-    windowsHide: false,
+  // Verify pet-state.json persisted and overlaySupported is not persisted as stale config
+  const persistedRaw = await waitFor(() => {
+    const p = path.join(tempDataDir, 'pet-state.json');
+    return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : null;
   });
+  assert.equal('overlaySupported' in persistedRaw, false, 'overlaySupported must be computed dynamically, not persisted');
 
-  const healthConnected = await waitFor(async () => {
-    const h = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/health`, { headers: authHeaders })).json();
-    return h.overlayConnected ? h : null;
-  }, 5000);
-  assert.equal(healthConnected.overlayConnected, true);
+  // 7. Windows-only native binary verification (pet-hook.exe + pet-overlay.exe)
+  if (IS_WINDOWS) {
+    const beforeExeToolCalls = (await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json()).stats.toolCalls;
+    const hkExeRes = await runHookExe({
+      hookEventName: 'PostToolUse',
+      toolCall: { name: 'read_file', args: { Path: 'C:\\repo\\README.md' } },
+    });
+    assert.equal(hkExeRes.code, 0);
+    assert.equal(hkExeRes.out, '{}');
+    const afterExeState = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+    assert.equal(afterExeState.stats.toolCalls, beforeExeToolCalls + 1);
 
-  // Measure pet-overlay.exe RAM usage
-  const memOut = execSync(
-    `powershell -NoProfile -Command "(Get-Process -Id ${overlayProc.pid}).WorkingSet64"`,
-    { encoding: 'utf8' },
-  ).trim();
-  const workingSetMB = Number(memOut) / (1024 * 1024);
-  console.log(`pet-overlay.exe WorkingSet RAM: ${workingSetMB.toFixed(2)} MB`);
-  assert.ok(workingSetMB > 0 && workingSetMB < 28, `Unexpected overlay RAM usage: ${workingSetMB.toFixed(2)} MB`);
+    overlayProc = spawn(overlayExe, ['--port', String(bridgeJson.port), '--sprites', spritesPath], {
+      env: { ...process.env, PLUGIN_DATA: tempDataDir },
+      stdio: 'ignore',
+      windowsHide: false,
+    });
 
-  // Close MCP server stdin -> must send shutdown SSE and cause overlay to exit cleanly
-  const overlayExited = new Promise((resolve) => overlayProc.once('exit', (code) => resolve(code)));
-  serverProc.stdin.end();
-  const ovCode = await Promise.race([
-    overlayExited,
-    new Promise((_, rej) => setTimeout(() => rej(new Error('Overlay did not exit after server shutdown')), 5000)),
-  ]);
-  console.log(`pet-overlay.exe exited cleanly with code ${ovCode}`);
+    const healthConnected = await waitFor(async () => {
+      const h = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/health`, { headers: authHeaders })).json();
+      return h.overlayConnected ? h : null;
+    }, 5000);
+    assert.equal(healthConnected.overlayConnected, true);
+
+    // Measure pet-overlay.exe RAM usage
+    const memOut = execSync(
+      `powershell -NoProfile -Command "(Get-Process -Id ${overlayProc.pid}).WorkingSet64"`,
+      { encoding: 'utf8' },
+    ).trim();
+    const workingSetMB = Number(memOut) / (1024 * 1024);
+    console.log(`pet-overlay.exe WorkingSet RAM: ${workingSetMB.toFixed(2)} MB`);
+    assert.ok(workingSetMB > 0 && workingSetMB < 28, `Unexpected overlay RAM usage: ${workingSetMB.toFixed(2)} MB`);
+
+    // Close MCP server stdin -> must send shutdown SSE and cause overlay to exit cleanly
+    const overlayExited = new Promise((resolve) => overlayProc.once('exit', (code) => resolve(code)));
+    serverProc.stdin.end();
+    const ovCode = await Promise.race([
+      overlayExited,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Overlay did not exit after server shutdown')), 5000)),
+    ]);
+    console.log(`pet-overlay.exe exited cleanly with code ${ovCode}`);
+  } else {
+    const serverExited = new Promise((resolve) => serverProc.once('exit', (code) => resolve(code)));
+    serverProc.stdin.end();
+    const srvCode = await Promise.race([
+      serverExited,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Server did not exit cleanly')), 5000)),
+    ]);
+    assert.equal(srvCode, 0);
+    console.log('Non-Windows platform: skipped native .exe overlay tests');
+  }
   assert.equal(serverStderr.trim(), '', `Unexpected server stderr: ${serverStderr}`);
 
   console.log('ALL END-TO-END VERIFICATIONS PASSED!');

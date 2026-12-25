@@ -1,14 +1,25 @@
 param(
     [switch]$SkipBuild,
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "",
     [string]$OutZip = ""
 )
 
 $ErrorActionPreference = "Stop"
 
+if (-not $Arch) {
+    try {
+        $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+        if ($osArch -eq "arm64") { $Arch = "arm64" } else { $Arch = "x64" }
+    } catch {
+        if ($env:PROCESSOR_ARCHITECTURE -match "ARM64") { $Arch = "arm64" } else { $Arch = "x64" }
+    }
+}
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $RepoRoot "dist"
 if (-not $OutZip) {
-    $OutZip = Join-Path $DistDir "antigravity-pet-windows-x64.zip"
+    $OutZip = Join-Path $DistDir "antigravity-pet-windows-$Arch.zip"
 }
 
 if (-not $SkipBuild) {
@@ -18,8 +29,8 @@ if (-not $SkipBuild) {
         & npm.cmd run build:ui
         if ($LASTEXITCODE -ne 0) { throw "UI build failed" }
 
-        Write-Host "Building Native Win32 C++ binaries..."
-        & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "build-native.ps1")
+        Write-Host "Building Native Win32 C++ binaries ($Arch)..."
+        & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "build-native.ps1") -Arch $Arch
         if ($LASTEXITCODE -ne 0) { throw "Native build failed" }
     } finally {
         Pop-Location
@@ -27,6 +38,7 @@ if (-not $SkipBuild) {
 }
 
 $RequiredFiles = @(
+    (Join-Path $RepoRoot "server\pet-hook.mjs"),
     (Join-Path $DistDir "panel.html"),
     (Join-Path $DistDir "bin\pet-hook.exe"),
     (Join-Path $DistDir "bin\pet-overlay.exe")
@@ -61,6 +73,7 @@ try {
 
     Copy-Item (Join-Path $RepoRoot "server\mcp-server.mjs") (Join-Path $StageDir "server\mcp-server.mjs") -Force
     Copy-Item (Join-Path $RepoRoot "server\state-engine.mjs") (Join-Path $StageDir "server\state-engine.mjs") -Force
+    Copy-Item (Join-Path $RepoRoot "server\pet-hook.mjs") (Join-Path $StageDir "server\pet-hook.mjs") -Force
     Copy-Item (Join-Path $RepoRoot "shared\pet-sprites.json") (Join-Path $StageDir "shared\pet-sprites.json") -Force
     Copy-Item (Join-Path $DistDir "panel.html") (Join-Path $StageDir "ui\panel.html") -Force
     Copy-Item (Join-Path $DistDir "bin\pet-hook.exe") (Join-Path $StageDir "bin\pet-hook.exe") -Force
@@ -79,7 +92,24 @@ try {
         Remove-Item $OutZip -Force
     }
 
-    Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $OutZip -Force
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $FullOutZip = [System.IO.Path]::GetFullPath($OutZip)
+    $ZipArchive = [System.IO.Compression.ZipFile]::Open($FullOutZip, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $StagePrefix = $StageDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        foreach ($file in (Get-ChildItem -Path $StageDir -File -Recurse | Sort-Object FullName)) {
+            $relPath = $file.FullName.Substring($StagePrefix.Length).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $ZipArchive,
+                $file.FullName,
+                $relPath,
+                [System.IO.Compression.CompressionLevel]::Optimal
+            )
+        }
+    } finally {
+        $ZipArchive.Dispose()
+    }
     $ZipKB = [math]::Round((Get-Item $OutZip).Length / 1KB, 1)
     $HashHex = (Get-FileHash -Path $OutZip -Algorithm SHA256).Hash.ToLowerInvariant()
     $ZipName = Split-Path -Leaf $OutZip

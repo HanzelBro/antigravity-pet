@@ -285,6 +285,7 @@ export class PetStateEngine {
       ...this.state,
       bubbleText: bubbleActive ? this.state.bubbleText : '',
       overlayConnected: this.overlayConnected,
+      overlaySupported: process.platform === 'win32',
     };
   }
 

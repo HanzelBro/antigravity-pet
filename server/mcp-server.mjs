@@ -10,6 +10,7 @@ import { PetStateEngine, VALID_MOODS } from './state-engine.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, '..');
+const IS_WINDOWS = process.platform === 'win32';
 
 function parseArgs(argv) {
   const opts = {
@@ -67,7 +68,7 @@ const engine = new PetStateEngine({
 });
 
 function spawnOverlayIfNeeded() {
-  if (opts.noOverlay || shuttingDown) return;
+  if (!IS_WINDOWS || opts.noOverlay || shuttingDown) return;
   if (!engine.state.overlayEnabled) return;
   if (sseClients.size > 0) return;
   if (!fs.existsSync(overlayExePath)) return;

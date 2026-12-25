@@ -62,7 +62,25 @@ if ($UseLocalSource) {
 
     Write-Host "Fetching release metadata from $ApiUrl..."
     $Release = Invoke-RestMethod -Uri $ApiUrl -Headers $Headers -Method Get
-    $Asset = $Release.assets | Where-Object { $_.name -like "*antigravity-pet*windows*.zip" } | Select-Object -First 1
+
+    $Arch = "x64"
+    try {
+        $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+        if ($osArch -eq "arm64") { $Arch = "arm64" }
+    } catch {
+        if ($env:PROCESSOR_ARCHITECTURE -match "ARM64") { $Arch = "arm64" }
+    }
+
+    $Asset = $Release.assets | Where-Object { $_.name -like "*antigravity-pet*windows-$Arch*.zip" } | Select-Object -First 1
+    if (-not $Asset -and $Arch -eq "arm64") {
+        $Asset = $Release.assets | Where-Object { $_.name -like "*antigravity-pet*windows-x64*.zip" } | Select-Object -First 1
+        if ($Asset) {
+            Write-Host "Note: Windows ARM64 detected; falling back to $($Asset.name) (runs via x64 emulation)."
+        }
+    }
+    if (-not $Asset) {
+        $Asset = $Release.assets | Where-Object { $_.name -like "*antigravity-pet*windows*.zip" } | Select-Object -First 1
+    }
     if (-not $Asset) {
         $Asset = $Release.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
     }
@@ -81,7 +99,10 @@ if ($UseLocalSource) {
 
         $ShaAsset = $Release.assets | Where-Object { $_.name -eq "$($Asset.name).sha256" } | Select-Object -First 1
         if (-not $ShaAsset) {
-            $ShaAsset = $Release.assets | Where-Object { $_.name -like "*.sha256" } | Select-Object -First 1
+            $AllShaAssets = @($Release.assets | Where-Object { $_.name -like "*.sha256" })
+            if ($AllShaAssets.Count -eq 1) {
+                $ShaAsset = $AllShaAssets[0]
+            }
         }
         if ($ShaAsset) {
             $ShaPath = Join-Path $TempRoot $ShaAsset.name
