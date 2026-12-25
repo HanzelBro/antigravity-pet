@@ -40,6 +40,9 @@ const bridgeFilePath = path.join(opts.dataDir, 'bridge.json');
 const sseClients = new Set();
 let bridgePort = 48765;
 const bridgeToken = crypto.randomBytes(32).toString('hex');
+let bridgeRole = 'starting'; // 'starting' | 'primary' | 'secondary'
+let primaryBridge = null;
+let promotionPromise = null;
 let overlayChild = null;
 let shuttingDown = false;
 
@@ -220,6 +223,26 @@ const httpServer = http.createServer(async (req, res) => {
     }
   }
 
+  if (req.method === 'POST' && urlPath === '/say') {
+    try {
+      const payload = await readJsonBody(req);
+      const snapshot = engine.say(payload?.text || '', payload?.mood || null, payload?.durationMs || 5000);
+      return writeJsonResponse(res, 200, { ok: true, state: snapshot });
+    } catch {
+      return writeJsonResponse(res, 400, { ok: false, error: 'invalid_json' });
+    }
+  }
+
+  if (req.method === 'POST' && urlPath === '/react') {
+    try {
+      const payload = await readJsonBody(req);
+      const snapshot = engine.react(payload?.mood || 'happy', payload?.text || '', payload?.durationMs || 5000);
+      return writeJsonResponse(res, 200, { ok: true, state: snapshot });
+    } catch {
+      return writeJsonResponse(res, 400, { ok: false, error: 'invalid_json' });
+    }
+  }
+
   if (req.method === 'POST' && urlPath === '/interact') {
     try {
       const payload = await readJsonBody(req);
@@ -241,9 +264,88 @@ const httpServer = http.createServer(async (req, res) => {
   return writeJsonResponse(res, 404, { ok: false, error: 'not_found' });
 });
 
+function readBridgeFile() {
+  try {
+    if (!fs.existsSync(bridgeFilePath)) return null;
+    const raw = JSON.parse(fs.readFileSync(bridgeFilePath, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function bridgeRequest(cfg, method, urlPath, bodyObj = null, timeoutMs = 1500) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const bodyStr = bodyObj === null ? null : JSON.stringify(bodyObj);
+    const headers = {
+      Authorization: `Bearer ${cfg.token}`,
+    };
+    if (bodyStr !== null) {
+      headers['Content-Type'] = 'application/json; charset=utf-8';
+      headers['Content-Length'] = Buffer.byteLength(bodyStr, 'utf8');
+    }
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: Number(cfg.port),
+        path: urlPath,
+        method,
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (!text) return done(null, { status: res.statusCode || 0, data: null });
+          try {
+            done(null, { status: res.statusCode || 0, data: JSON.parse(text) });
+          } catch (err) {
+            done(err);
+          }
+        });
+        res.on('error', (err) => {
+          err.isNetworkError = true;
+          done(err);
+        });
+      },
+    );
+    req.setTimeout(timeoutMs, () => {
+      const err = new Error('Bridge request timed out');
+      err.code = 'ETIMEDOUT';
+      err.isNetworkError = true;
+      req.destroy(err);
+      done(err);
+    });
+    req.on('error', (err) => {
+      err.isNetworkError = true;
+      done(err);
+    });
+    if (bodyStr !== null) req.write(bodyStr);
+    req.end();
+  });
+}
+
+async function probeBridgeHealth(cfg) {
+  if (!cfg || !cfg.port || !cfg.token) return null;
+  try {
+    const res = await bridgeRequest(cfg, 'GET', '/health', null, 450);
+    return res.status === 200 && res.data?.ok === true ? res.data : null;
+  } catch {
+    return null;
+  }
+}
+
 function writeBridgeFile(port) {
   fs.mkdirSync(opts.dataDir, { recursive: true });
-  const tmp = `${bridgeFilePath}.tmp`;
+  const tmp = `${bridgeFilePath}.${process.pid}.tmp`;
   fs.writeFileSync(
     tmp,
     JSON.stringify({ port, pid: process.pid, startedAt: Date.now(), token: bridgeToken }, null, 2),
@@ -264,7 +366,7 @@ function removeOwnedBridgeFile() {
   }
 }
 
-async function startBridge() {
+async function bindAsPrimary() {
   const tryListen = (port) =>
     new Promise((resolve, reject) => {
       const onError = (err) => {
@@ -284,10 +386,94 @@ async function startBridge() {
   } catch {
     bridgePort = await tryListen(0);
   }
+  if (shuttingDown) {
+    try {
+      httpServer.close();
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  bridgeRole = 'primary';
+  primaryBridge = null;
   writeBridgeFile(bridgePort);
   if (engine.state.overlayAutoStart && engine.state.overlayEnabled) {
     spawnOverlayIfNeeded();
   }
+}
+
+function promoteOrRefreshPrimary() {
+  if (promotionPromise) return promotionPromise;
+  promotionPromise = (async () => {
+    if (bridgeRole === 'primary') return 'primary';
+
+    const candidate = readBridgeFile();
+    if (
+      candidate?.pid &&
+      candidate.pid !== process.pid &&
+      candidate.port &&
+      candidate.token
+    ) {
+      const health = await probeBridgeHealth(candidate);
+      if (health?.ok) {
+        bridgeRole = 'secondary';
+        primaryBridge = candidate;
+        return 'secondary';
+      }
+    }
+
+    engine.reloadFromDisk();
+    await bindAsPrimary();
+    return 'primary';
+  })().finally(() => {
+    promotionPromise = null;
+  });
+  return promotionPromise;
+}
+
+async function forwardToPrimary(method, urlPath, bodyObj = null) {
+  if (bridgeRole !== 'secondary' || !primaryBridge) {
+    return { forwarded: false, data: null };
+  }
+  try {
+    const res = await bridgeRequest(primaryBridge, method, urlPath, bodyObj, 2000);
+    if (res.status >= 200 && res.status < 300) {
+      return { forwarded: true, data: res.data };
+    }
+    if (res.status !== 401) {
+      throw new Error(res.data?.error || `Primary bridge returned HTTP ${res.status}`);
+    }
+  } catch (err) {
+    if (!err?.isNetworkError) throw err;
+  }
+
+  const role = await promoteOrRefreshPrimary();
+  if (role === 'secondary' && primaryBridge) {
+    const retry = await bridgeRequest(primaryBridge, method, urlPath, bodyObj, 2000);
+    if (retry.status >= 200 && retry.status < 300) {
+      return { forwarded: true, data: retry.data };
+    }
+    throw new Error(retry.data?.error || `Primary bridge returned HTTP ${retry.status}`);
+  }
+  return { forwarded: false, data: null };
+}
+
+async function startBridge() {
+  const existing = readBridgeFile();
+  if (
+    existing?.pid &&
+    existing.pid !== process.pid &&
+    existing.port &&
+    existing.token
+  ) {
+    const health = await probeBridgeHealth(existing);
+    if (health?.ok) {
+      bridgeRole = 'secondary';
+      primaryBridge = existing;
+      return;
+    }
+  }
+  await bindAsPrimary();
 }
 
 // --- MCP JSON-RPC 2.0 over stdio ---
@@ -374,6 +560,7 @@ const TOOLS = [
             'set_muted',
             'set_overlay_enabled',
             'set_overlay_autostart',
+            'set_overlay_dock_mode',
             'save_position',
             'save_offset',
             'reset_offset',
@@ -391,6 +578,7 @@ const TOOLS = [
         muted: { type: 'boolean' },
         enabled: { type: 'boolean' },
         autoStart: { type: 'boolean' },
+        mode: { type: 'string', enum: ['docked', 'standalone'] },
         x: { type: 'number' },
         y: { type: 'number' },
         dx: { type: 'number' },
@@ -422,10 +610,12 @@ function readPanelHtml() {
   return fs.readFileSync(target, 'utf8');
 }
 
-function handleToolCall(name, args = {}) {
+async function handleToolCall(name, args = {}) {
+  await bridgeReady;
   switch (name) {
     case 'pet_open_panel': {
-      const snapshot = engine.getSnapshot();
+      const fwd = await forwardToPrimary('GET', '/state');
+      const snapshot = fwd.forwarded ? fwd.data : engine.getSnapshot();
       return {
         content: [
           {
@@ -437,21 +627,30 @@ function handleToolCall(name, args = {}) {
       };
     }
     case 'pet_say': {
-      const snapshot = engine.say(args.text || '', args.mood || null, args.durationMs || 5000);
+      const payload = { text: args.text || '', mood: args.mood || null, durationMs: args.durationMs || 5000 };
+      const fwd = await forwardToPrimary('POST', '/say', payload);
+      const snapshot = fwd.forwarded
+        ? (fwd.data?.state ?? fwd.data)
+        : engine.say(payload.text, payload.mood, payload.durationMs);
       return {
         content: [{ type: 'text', text: `Pet says: "${snapshot.bubbleText}" (mood: ${snapshot.mood})` }],
         structuredContent: snapshot,
       };
     }
     case 'pet_react': {
-      const snapshot = engine.react(args.mood || 'happy', args.text || '', args.durationMs || 5000);
+      const payload = { mood: args.mood || 'happy', text: args.text || '', durationMs: args.durationMs || 5000 };
+      const fwd = await forwardToPrimary('POST', '/react', payload);
+      const snapshot = fwd.forwarded
+        ? (fwd.data?.state ?? fwd.data)
+        : engine.react(payload.mood, payload.text, payload.durationMs);
       return {
         content: [{ type: 'text', text: `Pet reacted with mood "${snapshot.mood}": ${snapshot.bubbleText}` }],
         structuredContent: snapshot,
       };
     }
     case 'pet_get_status': {
-      const snapshot = engine.getSnapshot();
+      const fwd = await forwardToPrimary('GET', '/state');
+      const snapshot = fwd.forwarded ? fwd.data : engine.getSnapshot();
       const tracker = snapshot.taskTracker || {};
       const taskSummary = tracker.active
         ? `Active task: "${tracker.currentFocus || tracker.goal || 'working'}"`
@@ -469,8 +668,15 @@ function handleToolCall(name, args = {}) {
       };
     }
     case 'pet_app_action': {
-      const { snapshot, overlayChanged } = engine.applyAction(args.action, args);
-      if (overlayChanged) syncOverlayState();
+      const fwd = await forwardToPrimary('POST', '/interact', args);
+      let snapshot;
+      if (fwd.forwarded) {
+        snapshot = fwd.data?.state ?? fwd.data;
+      } else {
+        const applied = engine.applyAction(args.action, args);
+        snapshot = applied.snapshot;
+        if (applied.overlayChanged) syncOverlayState();
+      }
       return {
         content: [{ type: 'text', text: `Action ${args.action} applied.` }],
         structuredContent: snapshot,
@@ -481,7 +687,7 @@ function handleToolCall(name, args = {}) {
   }
 }
 
-function handleRpcMessage(msg) {
+async function handleRpcMessage(msg) {
   if (!msg || typeof msg !== 'object') return;
   const { id, method, params } = msg;
   const hasId = id !== undefined && id !== null;
@@ -513,7 +719,7 @@ function handleRpcMessage(msg) {
       case 'tools/list':
         return sendResult(id, { tools: TOOLS });
       case 'tools/call': {
-        const result = handleToolCall(params?.name, params?.arguments || {});
+        const result = await handleToolCall(params?.name, params?.arguments || {});
         if (!result) return sendError(id, -32602, `Unknown tool: ${params?.name}`);
         return sendResult(id, result);
       }
@@ -555,6 +761,7 @@ function handleRpcMessage(msg) {
 }
 
 const heartbeatTimer = setInterval(() => {
+  if (bridgeRole !== 'primary') return;
   engine.tickTimers();
   for (const client of sseClients) {
     try {
@@ -570,24 +777,31 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(heartbeatTimer);
-  engine.persistNow();
-  stopOverlayClients();
-  removeOwnedBridgeFile();
-  try {
-    httpServer.close();
-  } catch {
-    // ignore
+  if (bridgeRole === 'primary') {
+    engine.persistNow();
+    stopOverlayClients();
+    removeOwnedBridgeFile();
+    try {
+      httpServer.close();
+    } catch {
+      // ignore
+    }
   }
   setTimeout(() => process.exit(0), 100);
 }
 
+let rpcChain = Promise.resolve();
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
   try {
     const parsed = JSON.parse(trimmed);
-    handleRpcMessage(parsed);
+    rpcChain = rpcChain
+      .then(() => handleRpcMessage(parsed))
+      .catch((err) => {
+        process.stderr.write(`[antigravity-pet] Unhandled RPC error: ${err?.message || err}\n`);
+      });
   } catch (err) {
     process.stderr.write(`[antigravity-pet] Invalid JSON-RPC line: ${err?.message || err}\n`);
   }
@@ -596,4 +810,5 @@ rl.on('close', shutdown);
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
-await startBridge();
+const bridgeReady = startBridge();
+await bridgeReady;

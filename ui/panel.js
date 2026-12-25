@@ -42,6 +42,8 @@ const I18N = {
     ovToggleOff: '🪟 Overlay: Mati',
     autoOn: '🚀 Auto-Start: Nyala',
     autoOff: '🚀 Auto-Start: Mati',
+    dockDocked: '📌 Mode: Dock',
+    dockStandalone: '📌 Mode: Standalone',
     ctxAttached: 'Status pet ditambahkan ke konteks pesan berikutnya.',
   },
   en: {
@@ -80,6 +82,8 @@ const I18N = {
     ovToggleOff: '🪟 Overlay: Off',
     autoOn: '🚀 Auto-Start: On',
     autoOff: '🚀 Auto-Start: Off',
+    dockDocked: '📌 Mode: Docked',
+    dockStandalone: '📌 Mode: Standalone',
     ctxAttached: 'Pet status attached to your next message context.',
   },
 };
@@ -842,6 +846,7 @@ function renderState(nextState) {
     nextState.sfxSeq,
     nextState.petScale,
     nextState.renderStyle,
+    nextState.overlayDockMode,
     Boolean(hostCaps?.message),
     Boolean(hostCaps?.updateModelContext),
   ]);
@@ -936,6 +941,10 @@ function renderState(nextState) {
   document.getElementById('btn-mute').textContent = nextState.muted ? t.sfxMute : t.sfxOn;
   document.getElementById('btn-overlay').textContent = nextState.overlayEnabled ? t.ovToggleOn : t.ovToggleOff;
   document.getElementById('btn-autostart').textContent = nextState.overlayAutoStart ? t.autoOn : t.autoOff;
+  const btnDockMode = document.getElementById('btn-dock-mode');
+  const isStandalone = nextState.overlayDockMode === 'standalone';
+  btnDockMode.textContent = isStandalone ? t.dockStandalone : t.dockDocked;
+  btnDockMode.classList.toggle('active', isStandalone);
 
   const catalogKey = `${nextState.character}|${nextState.palette}|${nextState.accessory}|${nextState.level}|${nextState.language}`;
   if (isFirst || catalogKey !== lastCatalogKey) {
@@ -1079,6 +1088,10 @@ document.getElementById('btn-overlay').onclick = () => {
 };
 document.getElementById('btn-autostart').onclick = () => {
   runAction({ action: 'set_overlay_autostart', autoStart: !currentState?.overlayAutoStart });
+};
+document.getElementById('btn-dock-mode').onclick = () => {
+  const next = currentState?.overlayDockMode === 'standalone' ? 'docked' : 'standalone';
+  runAction({ action: 'set_overlay_dock_mode', mode: next });
 };
 
 document.getElementById('btn-chat-pet').onclick = async () => {

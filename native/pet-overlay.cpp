@@ -271,6 +271,7 @@ struct PetVisualState {
     int level = 1;
     int offsetX = -18;
     int offsetY = -12;
+    std::string overlayDockMode = "docked";
     int sfxSeq = 0;
     std::string sfxType = "none";
     std::string sfxTarget = "none";
@@ -298,6 +299,7 @@ enum MenuIds {
     CMD_CHAR_SLIME,
     CMD_CHAR_FOX,
     CMD_MUTE_TOGGLE,
+    CMD_DOCK_MODE_TOGGLE,
     CMD_RESET_POS,
     CMD_EXIT,
 };
@@ -310,6 +312,7 @@ static HANDLE g_sseThread = nullptr;
 static int g_port = 48765;
 static std::string g_token;
 static bool g_standalone = false;
+static bool g_cliStandalone = false;
 static std::string g_spritesPath;
 
 static std::map<std::string, CharacterSprites> g_chars;
@@ -664,6 +667,12 @@ static void syncWithAntigravityWindow(HWND hwnd) {
         int physOffY = static_cast<int>(std::round(g_offsetY * g_dpiScale));
         int x = wa.right - g_winW + physOffX;
         int y = wa.bottom - g_winH + physOffY;
+        if (wa.right - wa.left >= g_winW) {
+            x = std::max(static_cast<int>(wa.left), std::min(x, static_cast<int>(wa.right) - g_winW));
+        }
+        if (wa.bottom - wa.top >= g_winH) {
+            y = std::max(static_cast<int>(wa.top), std::min(y, static_cast<int>(wa.bottom) - g_winH));
+        }
         if (!g_dragging && (x != g_lastPlacedX || y != g_lastPlacedY)) {
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, g_winW, g_winH, SWP_NOACTIVATE);
             g_lastPlacedX = x;
@@ -881,6 +890,10 @@ static void applyStateJson(const JsonVal& root) {
     if (const JsonVal* off = root.get("overlayOffset")) {
         if (const JsonVal* dx = off->get("dx")) g_state.offsetX = static_cast<int>(dx->num(-18));
         if (const JsonVal* dy = off->get("dy")) g_state.offsetY = static_cast<int>(dy->num(-12));
+    }
+    if (const JsonVal* v = root.get("overlayDockMode")) {
+        std::string dm = v->str("docked");
+        g_state.overlayDockMode = (dm == "standalone") ? "standalone" : "docked";
     }
     LeaveCriticalSection(&g_cs);
 
@@ -1754,6 +1767,8 @@ static void showQuickMenu(HWND hwnd) {
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (st.muted ? 0 : MF_CHECKED), CMD_MUTE_TOGGLE, isEn ? L"Audio SFX" : L"Suara SFX");
+    UINT dockFlags = MF_STRING | (g_standalone ? MF_CHECKED : 0) | (g_cliStandalone ? MF_GRAYED : 0);
+    AppendMenuW(menu, dockFlags, CMD_DOCK_MODE_TOGGLE, isEn ? L"Always-On-Top (Standalone)" : L"Selalu di Atas (Standalone)");
     AppendMenuW(menu, MF_STRING, CMD_RESET_POS, isEn ? L"Reset Corner Position" : L"Reset Posisi Pojok");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, CMD_EXIT, isEn ? L"Close Overlay" : L"Tutup Overlay");
@@ -1809,10 +1824,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_winW = nextW;
             g_winH = nextH;
 
-            if (!g_offsetLoaded || sizeChanged) {
-                g_offsetLoaded = true;
-                g_offsetX = st.offsetX;
-                g_offsetY = st.offsetY;
+            bool nextStandalone = g_cliStandalone || (st.overlayDockMode == "standalone");
+            bool modeChanged = (nextStandalone != g_standalone);
+            if (modeChanged) {
+                g_standalone = nextStandalone;
+            }
+
+            if (!g_offsetLoaded || sizeChanged || modeChanged) {
+                if (!g_offsetLoaded || sizeChanged) {
+                    g_offsetLoaded = true;
+                    g_offsetX = st.offsetX;
+                    g_offsetY = st.offsetY;
+                }
                 g_lastPlacedX = INT_MIN;
                 syncWithAntigravityWindow(hwnd);
             }
@@ -1893,19 +1916,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (g_dragMoved) {
                     RECT r{};
                     GetWindowRect(hwnd, &r);
-                    if (g_lastAgyHwnd && IsWindow(g_lastAgyHwnd)) {
-                        RECT agyRect{};
-                        if (GetWindowRect(g_lastAgyHwnd, &agyRect)) {
-                            int physOffX = r.left - (agyRect.right - g_winW);
-                            int physOffY = r.top - (agyRect.bottom - g_winH);
-                            g_offsetX = static_cast<int>(std::round(static_cast<float>(physOffX) / g_dpiScale));
-                            g_offsetY = static_cast<int>(std::round(static_cast<float>(physOffY) / g_dpiScale));
-                            g_lastPlacedX = r.left;
-                            g_lastPlacedY = r.top;
-                            char body[128];
-                            std::snprintf(body, sizeof(body), "{\"action\":\"save_offset\",\"dx\":%d,\"dy\":%d}", g_offsetX, g_offsetY);
-                            sendInteractAsync(body);
-                        }
+                    RECT anchor{};
+                    bool hasAnchor = false;
+                    if (g_standalone) {
+                        hasAnchor = SystemParametersInfoW(SPI_GETWORKAREA, 0, &anchor, 0) != FALSE;
+                    } else if (g_lastAgyHwnd && IsWindow(g_lastAgyHwnd)) {
+                        hasAnchor = GetWindowRect(g_lastAgyHwnd, &anchor) != FALSE;
+                    }
+                    if (hasAnchor) {
+                        int physOffX = r.left - (anchor.right - g_winW);
+                        int physOffY = r.top - (anchor.bottom - g_winH);
+                        g_offsetX = static_cast<int>(std::round(static_cast<float>(physOffX) / g_dpiScale));
+                        g_offsetY = static_cast<int>(std::round(static_cast<float>(physOffY) / g_dpiScale));
+                        g_lastPlacedX = r.left;
+                        g_lastPlacedY = r.top;
+                        char body[128];
+                        std::snprintf(body, sizeof(body), "{\"action\":\"save_offset\",\"dx\":%d,\"dy\":%d}", g_offsetX, g_offsetY);
+                        sendInteractAsync(body);
                     }
                 } else {
                     sendInteractAsync("{\"action\":\"pet\"}");
@@ -1932,6 +1959,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 case CMD_CHAR_SLIME: sendInteractAsync("{\"action\":\"set_character\",\"character\":\"slime\"}"); break;
                 case CMD_CHAR_FOX: sendInteractAsync("{\"action\":\"set_character\",\"character\":\"fox\"}"); break;
                 case CMD_MUTE_TOGGLE: sendInteractAsync("{\"action\":\"set_muted\"}"); break;
+                case CMD_DOCK_MODE_TOGGLE:
+                    if (!g_cliStandalone) sendInteractAsync("{\"action\":\"set_overlay_dock_mode\"}");
+                    break;
                 case CMD_RESET_POS:
                     g_offsetX = -18;
                     g_offsetY = -12;
@@ -2007,6 +2037,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         } else if (a == L"--sprites" && i + 1 < argc) {
             g_spritesPath = wideToUtf8(argv[++i]);
         } else if (a == L"--standalone") {
+            g_cliStandalone = true;
             g_standalone = true;
         }
     }

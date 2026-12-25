@@ -5,6 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { classifyTool } from '../server/state-engine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -45,6 +46,7 @@ async function waitFor(fn, timeoutMs = 4000, stepMs = 80) {
 }
 
 let serverProc = null;
+let secondaryProc = null;
 let overlayProc = null;
 
 try {
@@ -141,6 +143,17 @@ try {
   assert.deepEqual(offRes.structuredContent.overlayOffset, { dx: -40, dy: -24 });
   const resetOffRes = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'reset_offset' } });
   assert.deepEqual(resetOffRes.structuredContent.overlayOffset, { dx: -18, dy: -12 });
+
+  // Dock mode state & action tests
+  assert.equal(openRes.structuredContent.overlayDockMode, 'docked');
+  const dockStandalone = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_overlay_dock_mode', mode: 'standalone' } });
+  assert.equal(dockStandalone.structuredContent.overlayDockMode, 'standalone');
+  const dockDocked = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_overlay_dock_mode', mode: 'docked' } });
+  assert.equal(dockDocked.structuredContent.overlayDockMode, 'docked');
+  const dockToggleOn = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_overlay_dock_mode' } });
+  assert.equal(dockToggleOn.structuredContent.overlayDockMode, 'standalone');
+  const dockToggleOff = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'set_overlay_dock_mode' } });
+  assert.equal(dockToggleOff.structuredContent.overlayDockMode, 'docked');
 
   const bridgeJson = await waitFor(() => {
     const p = path.join(tempDataDir, 'bridge.json');
@@ -243,6 +256,140 @@ try {
   const statusTool = await rpc('tools/call', { name: 'pet_get_status', arguments: {} });
   assert.ok(statusTool.content[0].text.includes('Style: smooth') && statusTool.content[0].text.includes('135%'));
 
+  // 6b. Pattern-based dynamic tool matcher unit & E2E tests
+  assert.equal(classifyTool('mcp_agy-fast_fast_apply_edits'), 'coding');
+  assert.equal(classifyTool('mcp_agy-fast_fast_run_checks'), 'terminal');
+  assert.equal(classifyTool('mcp_agy-fast_fast_batch_search'), 'inspect');
+  assert.equal(classifyTool('custom_browser_navigate'), 'browsing');
+  assert.equal(classifyTool('web_search'), 'browsing');
+  assert.equal(classifyTool('search_web'), 'browsing');
+  assert.equal(classifyTool('custom_confirm_dialog'), 'approval');
+  assert.equal(classifyTool('run_workflow'), 'subagent');
+
+  // Advance past Lv.1->Lv.2 (86 + 15 -> 1/160 XP) so 6b hooks don't trigger a levelup override mid-sequence
+  const preLevelUp = await rpc('tools/call', { name: 'pet_app_action', arguments: { action: 'snack' } });
+  assert.ok(preLevelUp.structuredContent.level >= 2 && preLevelUp.structuredContent.xpToNext >= 160);
+
+  // Start a new turn so tracker.steps from the previous turn is cleared
+  await runHook({
+    hookEventName: 'PreInvocation',
+    lastUserInput: 'Verify dynamic tool matcher',
+  });
+
+  const hkFastEdit = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: {
+      name: 'mcp_agy-fast_fast_apply_edits',
+      args: { edits: [{ path: 'C:\\repo\\alpha.mjs' }, { path: 'C:\\repo\\beta.mjs' }] },
+    },
+  });
+  assert.equal(hkFastEdit.code, 0);
+  const stateFastEdit = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(stateFastEdit.mood, 'coding');
+  assert.ok(stateFastEdit.bubbleText.includes('alpha.mjs (+1)'), `Unexpected fast edit bubble: ${stateFastEdit.bubbleText}`);
+
+  const hkFastCheck = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: {
+      name: 'mcp_agy-fast_fast_run_checks',
+      args: { commands: [{ name: 'typecheck', command: 'tsc --noEmit' }] },
+    },
+  });
+  assert.equal(hkFastCheck.code, 0);
+  const stateFastCheck = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(stateFastCheck.mood, 'terminal');
+  assert.ok(stateFastCheck.bubbleText.includes('typecheck'), `Unexpected fast check bubble: ${stateFastCheck.bubbleText}`);
+
+  const hkFastSearch = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: {
+      name: 'mcp_agy-fast_fast_batch_search',
+      args: { queries: [{ pattern: 'classifyTool' }] },
+    },
+  });
+  assert.equal(hkFastSearch.code, 0);
+  const stateFastSearch = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(stateFastSearch.mood, 'thinking');
+  assert.ok(stateFastSearch.bubbleText.includes('classifyTool'), `Unexpected fast search bubble: ${stateFastSearch.bubbleText}`);
+
+  const hkBrowserNav = await runHook({
+    hookEventName: 'PostToolUse',
+    toolCall: {
+      name: 'custom_browser_navigate',
+      args: { url: 'https://example.com/docs' },
+    },
+  });
+  assert.equal(hkBrowserNav.code, 0);
+  const stateBrowserNav = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(stateBrowserNav.mood, 'browsing');
+  assert.ok(stateBrowserNav.bubbleText.includes('example.com/docs'), `Unexpected browser bubble: ${stateBrowserNav.bubbleText}`);
+
+  assert.equal(stateBrowserNav.stats.edits, 2);
+  assert.equal(stateBrowserNav.stats.commands, 3);
+
+  // 6c. Multi-instance bridge safety (secondary forwards to primary without clobbering bridge.json)
+  secondaryProc = spawn(
+    'node',
+    [serverPath, `--data-dir=${tempDataDir}`, `--plugin-root=${repoRoot}`, '--no-overlay'],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  let secondaryStderr = '';
+  secondaryProc.stderr.on('data', (d) => (secondaryStderr += d.toString()));
+
+  const secPending = new Map();
+  let secNextId = 1;
+  const secRl = readline.createInterface({ input: secondaryProc.stdout });
+  secRl.on('line', (line) => {
+    const msg = JSON.parse(line);
+    if (msg.id && secPending.has(msg.id)) {
+      const { resolve, reject } = secPending.get(msg.id);
+      secPending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message));
+      else resolve(msg.result);
+    }
+  });
+  const secRpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = secNextId++;
+      secPending.set(id, { resolve, reject });
+      secondaryProc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  await secRpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'verify-secondary', version: '1.0' } });
+  secondaryProc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+  const bridgeAfterSec = JSON.parse(fs.readFileSync(path.join(tempDataDir, 'bridge.json'), 'utf8'));
+  assert.deepEqual(bridgeAfterSec, bridgeJson, 'Secondary must not overwrite bridge.json');
+
+  const secSayRes = await secRpc('tools/call', { name: 'pet_say', arguments: { text: 'Halo dari secondary!', mood: 'happy' } });
+  assert.equal(secSayRes.structuredContent.bubbleText, 'Halo dari secondary!');
+  const primaryAfterSecSay = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(primaryAfterSecSay.bubbleText, 'Halo dari secondary!');
+
+  const bridgeAfterSecCall = JSON.parse(fs.readFileSync(path.join(tempDataDir, 'bridge.json'), 'utf8'));
+  assert.deepEqual(bridgeAfterSecCall, bridgeJson, 'Secondary must not overwrite bridge.json after startBridge completes');
+
+  const secPetRes = await secRpc('tools/call', { name: 'pet_app_action', arguments: { action: 'pet' } });
+  assert.equal(secPetRes.structuredContent.stats.pets, 2);
+
+  const primaryAfterSec = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/state`, { headers: authHeaders })).json();
+  assert.equal(primaryAfterSec.stats.pets, 2);
+
+  const secExited = new Promise((resolve) => secondaryProc.once('exit', (code) => resolve(code)));
+  secondaryProc.stdin.end();
+  const secExitCode = await Promise.race([
+    secExited,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('Secondary did not exit cleanly')), 4000)),
+  ]);
+  secondaryProc = null;
+  assert.equal(secExitCode, 0);
+  assert.equal(secondaryStderr.trim(), '', `Unexpected secondary stderr: ${secondaryStderr}`);
+
+  const bridgeAfterSecExit = JSON.parse(fs.readFileSync(path.join(tempDataDir, 'bridge.json'), 'utf8'));
+  assert.deepEqual(bridgeAfterSecExit, bridgeJson, 'Shutting down secondary must preserve primary bridge.json');
+  const primaryHealthStillOk = await (await fetch(`http://127.0.0.1:${bridgeJson.port}/health`, { headers: authHeaders })).json();
+  assert.equal(primaryHealthStillOk.ok, true);
+
   // Verify pet-state.json persisted
   await waitFor(() => fs.existsSync(path.join(tempDataDir, 'pet-state.json')));
 
@@ -281,6 +428,7 @@ try {
   console.log('ALL END-TO-END VERIFICATIONS PASSED!');
 } finally {
   try { overlayProc?.kill(); } catch {}
+  try { secondaryProc?.kill(); } catch {}
   try { serverProc?.kill(); } catch {}
   fs.rmSync(tempDataDir, { recursive: true, force: true });
 }
